@@ -39,7 +39,7 @@
         "title": "Options du Smart Toilet",
         "data": {
           "name": "Nom de l'appareil",
-          "model": "Modèle de WC (changement = redémarrage requis)"
+          "model": "Modèle de WC"
         }
       }
     }

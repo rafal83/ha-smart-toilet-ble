@@ -240,25 +240,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         config_entry: config_entries.ConfigEntry,
     ) -> OptionsFlowHandler:
         """Get the options flow for this handler."""
-        return OptionsFlowHandler(config_entry)
+        return OptionsFlowHandler()
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
-    """Handle options flow for Smart Toilet BLE."""
+    """Handle options flow for Smart Toilet BLE.
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize options flow."""
-        self.config_entry = config_entry
+    self.config_entry is provided by Home Assistant.
+    """
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
         if user_input is not None:
-            return self.async_create_entry(
-                title="",
-                data=user_input,
+            # The coordinator only reads entry.data: persist the changes there.
+            # The update listener registered in async_setup_entry reloads the entry.
+            self.hass.config_entries.async_update_entry(
+                self.config_entry,
+                data={**self.config_entry.data, **user_input},
             )
+            return self.async_create_entry(title="", data={})
 
         # Build model selector for options
         model_options = [

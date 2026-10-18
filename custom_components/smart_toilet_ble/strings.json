@@ -39,7 +39,7 @@
         "title": "Smart Toilet Options",
         "data": {
           "name": "Device Name",
-          "model": "Toilet Model (change requires restart)"
+          "model": "Toilet Model"
         }
       }
     }
