@@ -22,6 +22,14 @@
           "name": "Nom",
           "mac_address": "Adresse MAC (ex : AA:BB:CC:DD:EE:FF)"
         }
+      },
+      "bluetooth_confirm": {
+        "title": "Smart Toilet BLE détecté",
+        "description": "Smart Toilet BLE détecté : {name} ({address}). Choisissez son modèle et son nom.",
+        "data": {
+          "name": "Nom",
+          "model": "Modèle de WC"
+        }
       }
     },
     "error": {

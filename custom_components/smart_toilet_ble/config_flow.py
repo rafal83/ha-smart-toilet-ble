@@ -8,7 +8,10 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.components.bluetooth import async_discovered_service_info
+from homeassistant.components.bluetooth import (
+    BluetoothServiceInfoBleak,
+    async_discovered_service_info,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
@@ -34,6 +37,11 @@ def validate_mac_address(mac: str) -> bool:
     return bool(MAC_PATTERN.match(mac.strip()))
 
 
+def normalize_mac_address(mac: str) -> str:
+    """Return the MAC address uppercased with ':' separators (the unique id)."""
+    return mac.strip().upper().replace("-", ":")
+
+
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Smart Toilet BLE."""
 
@@ -43,6 +51,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Initialize the config flow."""
         self._discovered_devices: dict[str, str] = {}
         self._selected_model: str = DEFAULT_MODEL
+        self._discovery_info: BluetoothServiceInfoBleak | None = None
 
     def _get_discovered_devices(self) -> dict[str, str]:
         """Get discovered BLE devices from Home Assistant."""
@@ -87,16 +96,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle the initial step - select model."""
         errors: dict[str, str] = {}
         
-        # Build model selector
         model_options = [
             selector.SelectOptionDict(value=model_id, label=f"{model.name} ({model.manufacturer})")
             for model_id, model in TOILET_MODELS.items()
         ]
-        model_options.insert(0, selector.SelectOptionDict(
-            value="auto_detect",
-            label="🔍 Auto-detect (recommended)"
-        ))
-        
+
         data_schema = vol.Schema({
             vol.Required("model", default=DEFAULT_MODEL): selector.SelectSelector(
                 selector.SelectSelectorConfig(
@@ -107,19 +111,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         })
         
         if user_input is not None:
-            model = user_input.get("model", DEFAULT_MODEL)
-            
-            if model == "auto_detect":
-                # Try to auto-detect
-                discovered = self._get_discovered_devices()
-                if discovered:
-                    # For now, default to generic - auto-detection can be enhanced later
-                    self._selected_model = DEFAULT_MODEL
-                else:
-                    self._selected_model = DEFAULT_MODEL
-            else:
-                self._selected_model = model
-            
+            self._selected_model = user_input.get("model", DEFAULT_MODEL)
+
             # Proceed to device selection
             return await self.async_step_device()
 
@@ -169,21 +162,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if device_selection == "manual":
                 return await self.async_step_manual()
             else:
-                mac_address = device_selection.strip()
-                
+                mac_address = normalize_mac_address(device_selection)
+
                 if not validate_mac_address(mac_address):
                     errors["device_selection"] = "invalid_mac"
                 else:
-                    for existing_entry in self._async_current_entries():
-                        if existing_entry.data.get("mac_address") == mac_address:
-                            return self.async_abort(reason="already_configured")
-                    
+                    await self.async_set_unique_id(mac_address)
+                    self._abort_if_unique_id_configured()
+
                     model = get_model(self._selected_model)
                     return self.async_create_entry(
                         title=f"{model.name} ({mac_address[-5:]})",
                         data={
                             "name": model.name,
-                            "mac_address": mac_address.upper(),
+                            "mac_address": mac_address,
                             "model": self._selected_model,
                         },
                     )
@@ -204,25 +196,24 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         
         if user_input is not None:
-            mac_address = user_input.get("mac_address", "").strip()
-            
+            mac_address = normalize_mac_address(user_input.get("mac_address", ""))
+
             if not validate_mac_address(mac_address):
                 errors["mac_address"] = "invalid_mac"
             else:
-                for existing_entry in self._async_current_entries():
-                    if existing_entry.data.get("mac_address") == mac_address:
-                        return self.async_abort(reason="already_configured")
-                
+                await self.async_set_unique_id(mac_address)
+                self._abort_if_unique_id_configured()
+
                 model = get_model(self._selected_model)
                 return self.async_create_entry(
                     title=f"{model.name} ({mac_address[-5:]})",
                     data={
                         "name": user_input.get("name", model.name),
-                        "mac_address": mac_address.upper(),
+                        "mac_address": mac_address,
                         "model": self._selected_model,
                     },
                 )
-        
+
         data_schema = vol.Schema({
             vol.Required("name", default="Smart Toilet"): str,
             vol.Required("mac_address", default=""): str,
@@ -232,6 +223,61 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="manual",
             data_schema=data_schema,
             errors=errors,
+        )
+
+    async def async_step_bluetooth(
+        self, discovery_info: BluetoothServiceInfoBleak
+    ) -> FlowResult:
+        """Handle a device found by the Home Assistant Bluetooth integration."""
+        await self.async_set_unique_id(normalize_mac_address(discovery_info.address))
+        self._abort_if_unique_id_configured()
+
+        self._discovery_info = discovery_info
+        self.context["title_placeholders"] = {
+            "name": discovery_info.name or discovery_info.address
+        }
+        return await self.async_step_bluetooth_confirm()
+
+    async def async_step_bluetooth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Confirm a discovered device and pick its model."""
+        assert self._discovery_info is not None
+        discovery_info = self._discovery_info
+        mac_address = normalize_mac_address(discovery_info.address)
+
+        if user_input is not None:
+            model_id = user_input.get("model", DEFAULT_MODEL)
+            model = get_model(model_id)
+            return self.async_create_entry(
+                title=f"{model.name} ({mac_address[-5:]})",
+                data={
+                    "name": user_input.get("name", model.name),
+                    "mac_address": mac_address,
+                    "model": model_id,
+                },
+            )
+
+        model_options = [
+            selector.SelectOptionDict(value=model_id, label=f"{model.name} ({model.manufacturer})")
+            for model_id, model in TOILET_MODELS.items()
+        ]
+        data_schema = vol.Schema({
+            vol.Required("name", default="Smart Toilet"): str,
+            vol.Required("model", default=DEFAULT_MODEL): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=model_options,
+                    mode="dropdown",
+                )
+            ),
+        })
+        return self.async_show_form(
+            step_id="bluetooth_confirm",
+            data_schema=data_schema,
+            description_placeholders={
+                "name": discovery_info.name or discovery_info.address,
+                "address": mac_address,
+            },
         )
 
     @staticmethod

@@ -50,7 +50,6 @@ Paramètres > Appareils & services > Ajouter une intégration > "Smart Toilet BL
 Modèles disponibles :
 - **DM Smart Toilet** — protocole DM, app `DM Toilet Control v1.0.6`
 - **SKS Smart Toilet** — protocole SKS, app `com.sks.toilet v1.1.3`
-- **Auto-detect** — pour l'instant équivalent à DM par défaut, garde ce choix manuel pour ne pas te tromper
 
 ### Étape 2 : Sélectionner l'appareil
 

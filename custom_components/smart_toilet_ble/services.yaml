@@ -4,6 +4,13 @@ send_command:
   name: Send BLE Command
   description: Send a command to the smart toilet via BLE.
   fields:
+    config_entry_id:
+      name: Toilet
+      description: The toilet to control. Optional when only one toilet is configured.
+      required: false
+      selector:
+        config_entry:
+          integration: smart_toilet_ble
     command:
       name: Command
       description: The command to execute on the toilet.
@@ -114,6 +121,13 @@ set_temperature:
   name: Set Temperature
   description: Set the temperature level for seat, water, or air dryer.
   fields:
+    config_entry_id:
+      name: Toilet
+      description: The toilet to control. Optional when only one toilet is configured.
+      required: false
+      selector:
+        config_entry:
+          integration: smart_toilet_ble
     type:
       name: Type
       description: The temperature zone to control.
@@ -145,6 +159,13 @@ set_pressure:
   name: Set Water Pressure
   description: Set the water pressure level for washing functions.
   fields:
+    config_entry_id:
+      name: Toilet
+      description: The toilet to control. Optional when only one toilet is configured.
+      required: false
+      selector:
+        config_entry:
+          integration: smart_toilet_ble
     level:
       name: Level
       description: Water pressure level from 0 (minimum) to 5 (maximum).
@@ -160,17 +181,38 @@ set_pressure:
 flush:
   name: Flush Toilet
   description: Trigger the toilet to flush.
-  fields: {}
+  fields:
+    config_entry_id:
+      name: Toilet
+      description: The toilet to control. Optional when only one toilet is configured.
+      required: false
+      selector:
+        config_entry:
+          integration: smart_toilet_ble
 
 stop_all:
   name: Stop All Operations
   description: Immediately stop all ongoing toilet operations.
-  fields: {}
+  fields:
+    config_entry_id:
+      name: Toilet
+      description: The toilet to control. Optional when only one toilet is configured.
+      required: false
+      selector:
+        config_entry:
+          integration: smart_toilet_ble
 
 set_light_color:
   name: Set Ambient Light Color
   description: Set the RGB color of the ambient light.
   fields:
+    config_entry_id:
+      name: Toilet
+      description: The toilet to control. Optional when only one toilet is configured.
+      required: false
+      selector:
+        config_entry:
+          integration: smart_toilet_ble
     red:
       name: Red
       description: Red channel (0-255).

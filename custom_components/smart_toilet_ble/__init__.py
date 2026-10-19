@@ -5,11 +5,15 @@ import asyncio
 import logging
 from typing import Any
 
+import voluptuous as vol
 from bleak import BleakClient
 from bleak_retry_connector import establish_connection, BLEDevice
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.components.bluetooth import async_ble_device_from_address
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -47,8 +51,123 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["light", "select", "switch", "button", "sensor", "number"]
 
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+ATTR_CONFIG_ENTRY = "config_entry_id"
+
+SERVICE_BASE_SCHEMA = {vol.Optional(ATTR_CONFIG_ENTRY): cv.string}
+
+SERVICE_SEND_COMMAND = "send_command"
+SERVICE_SET_TEMPERATURE = "set_temperature"
+SERVICE_SET_PRESSURE = "set_pressure"
+SERVICE_FLUSH = "flush"
+SERVICE_STOP_ALL = "stop_all"
+SERVICE_SET_LIGHT_COLOR = "set_light_color"
+
+
+def _get_coordinator(hass: HomeAssistant, call: ServiceCall) -> SmartToiletCoordinator:
+    """Return the coordinator targeted by a service call.
+
+    The target is the ``config_entry_id`` field. It may only be omitted when a
+    single toilet is loaded.
+    """
+    coordinators: dict[str, SmartToiletCoordinator] = hass.data.get(DOMAIN, {})
+
+    if entry_id := call.data.get(ATTR_CONFIG_ENTRY):
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is None or entry.domain != DOMAIN:
+            raise ServiceValidationError(f"Config entry {entry_id} is not a Smart Toilet BLE entry")
+        if (coordinator := coordinators.get(entry_id)) is None:
+            raise ServiceValidationError(f"Config entry {entry.title} is not loaded")
+        return coordinator
+
+    if len(coordinators) == 1:
+        return next(iter(coordinators.values()))
+    if not coordinators:
+        raise ServiceValidationError("No Smart Toilet BLE entry is loaded")
+    raise ServiceValidationError(
+        f"Several toilets are configured, set {ATTR_CONFIG_ENTRY} to choose one"
+    )
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the integration services once, independently of config entries."""
+
+    async def async_handle_send_command(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call)
+        command_name = call.data["command"]
+        if command := coordinator.commands.get(command_name):
+            await coordinator.send_toilet_command(command.function, command.param)
+        else:
+            _LOGGER.warning("Unknown command: %s (model: %s)", command_name, coordinator.model_id)
+
+    async def async_handle_set_temperature(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call)
+        temp_type = call.data["type"]
+        if function := TEMP_FUNCTIONS.get(temp_type):
+            await coordinator.send_toilet_command(function, call.data["level"])
+        else:
+            _LOGGER.warning("Unknown temperature type: %s", temp_type)
+
+    async def async_handle_set_pressure(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call)
+        await coordinator.send_toilet_command(PRESSURE_FUNCTION, call.data["level"])
+
+    async def async_handle_flush(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call)
+        if flush_cmd := coordinator.commands.get("flush"):
+            await coordinator.send_toilet_command(flush_cmd.function, flush_cmd.param)
+
+    async def async_handle_stop_all(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call)
+        if stop_cmd := coordinator.commands.get("stop"):
+            await coordinator.send_toilet_command(stop_cmd.function, stop_cmd.param)
+
+    async def async_handle_set_light_color(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call)
+        await coordinator.set_light_rgb(
+            (call.data["red"], call.data["green"], call.data["blue"])
+        )
+
+    channel = vol.All(vol.Coerce(int), vol.Range(min=0, max=255))
+    level = vol.All(vol.Coerce(int), vol.Range(min=0, max=5))
+    services: dict[str, tuple[Any, dict]] = {
+        SERVICE_SEND_COMMAND: (async_handle_send_command, {vol.Required("command"): cv.string}),
+        SERVICE_SET_TEMPERATURE: (
+            async_handle_set_temperature,
+            {vol.Required("type"): cv.string, vol.Required("level"): level},
+        ),
+        SERVICE_SET_PRESSURE: (async_handle_set_pressure, {vol.Required("level"): level}),
+        SERVICE_FLUSH: (async_handle_flush, {}),
+        SERVICE_STOP_ALL: (async_handle_stop_all, {}),
+        SERVICE_SET_LIGHT_COLOR: (
+            async_handle_set_light_color,
+            {
+                vol.Required("red"): channel,
+                vol.Required("green"): channel,
+                vol.Required("blue"): channel,
+            },
+        ),
+    }
+    for service_name, (handler, fields) in services.items():
+        hass.services.async_register(
+            DOMAIN,
+            service_name,
+            handler,
+            schema=vol.Schema({**SERVICE_BASE_SCHEMA, **fields}),
+        )
+
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Smart Toilet BLE from a config entry."""
+    # Entries created before the unique id was introduced: adopt the MAC address.
+    if entry.unique_id is None:
+        hass.config_entries.async_update_entry(
+            entry, unique_id=entry.data["mac_address"].upper()
+        )
+
     coordinator = SmartToiletCoordinator(hass, entry)
 
     hass.async_create_background_task(
@@ -57,53 +176,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-
-    async def async_handle_send_command(call) -> None:
-        command_name = call.data.get("command", "")
-        commands = coordinator.commands
-        if command := commands.get(command_name):
-            await coordinator.send_toilet_command(command.function, command.param)
-        else:
-            _LOGGER.warning("Unknown command: %s (model: %s)", command_name, coordinator.model_id)
-
-    async def async_handle_set_temperature(call) -> None:
-        temp_type = call.data.get("type", "")
-        level = int(call.data.get("level", 0))
-        if function := TEMP_FUNCTIONS.get(temp_type):
-            await coordinator.send_toilet_command(function, level)
-        else:
-            _LOGGER.warning("Unknown temperature type: %s", temp_type)
-
-    async def async_handle_set_pressure(call) -> None:
-        level = int(call.data.get("level", 0))
-        await coordinator.send_toilet_command(PRESSURE_FUNCTION, level)
-
-    async def async_handle_flush(call) -> None:
-        flush_cmd = coordinator.commands.get("flush")
-        if flush_cmd:
-            await coordinator.send_toilet_command(flush_cmd.function, flush_cmd.param)
-
-    async def async_handle_stop_all(call) -> None:
-        stop_cmd = coordinator.commands.get("stop")
-        if stop_cmd:
-            await coordinator.send_toilet_command(stop_cmd.function, stop_cmd.param)
-
-    async def async_handle_set_light_color(call) -> None:
-        r = int(call.data.get("red", 255))
-        g = int(call.data.get("green", 255))
-        b = int(call.data.get("blue", 255))
-        await coordinator.set_light_rgb((r, g, b))
-
-    services = {
-        "send_command": async_handle_send_command,
-        "set_temperature": async_handle_set_temperature,
-        "set_pressure": async_handle_set_pressure,
-        "flush": async_handle_flush,
-        "stop_all": async_handle_stop_all,
-        "set_light_color": async_handle_set_light_color,
-    }
-    for service_name, handler in services.items():
-        hass.services.async_register(DOMAIN, service_name, handler)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -118,8 +190,6 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        for service_name in ["send_command", "set_temperature", "set_pressure", "flush", "stop_all", "set_light_color"]:
-            hass.services.async_remove(DOMAIN, service_name)
         coordinator = hass.data[DOMAIN].pop(entry.entry_id)
         await coordinator.async_disconnect()
     return unload_ok
