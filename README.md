@@ -130,7 +130,7 @@ HA choisit automatiquement la bonne langue selon le profil utilisateur. Pour ajo
 
 ## Prérequis
 
-- Home Assistant 2024.8.0+
+- Home Assistant 2024.11.0+
 - Adaptateur BLE (intégré ou dongle USB) ou ESPHome bluetooth_proxy
 - Adresse MAC du WC
 - Le téléphone ne doit pas être connecté au WC en parallèle (BLE = une seule connexion à la fois)

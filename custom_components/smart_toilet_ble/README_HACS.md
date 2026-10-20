@@ -58,7 +58,7 @@ Le firmware DM est unidirectionnel — il n'envoie **aucune notification BLE**. 
 
 ## Prérequis
 
-- Home Assistant 2024.8.0+
+- Home Assistant 2024.11.0+
 - Adaptateur BLE local ou ESPHome `bluetooth_proxy`
 - Adresse MAC du WC
 - Téléphone non connecté en BLE au WC en parallèle

@@ -121,7 +121,7 @@ parsées (header `0x55`).
 
 ## Prérequis
 
-- Home Assistant 2024.8.0+
+- Home Assistant 2024.11.0+
 - Adaptateur BLE local ou ESPHome `bluetooth_proxy`
 - Adresse MAC du WC
 - Téléphone non connecté en BLE au WC (BLE = une seule connexion à la fois)
