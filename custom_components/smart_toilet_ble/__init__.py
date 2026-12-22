@@ -439,6 +439,16 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         if self._shutting_down:
             coro.close()
             return False
+        # Deliver any pending caller cancellation before scheduling the owned op
+        # (historical already-caught cancellations do not raise on sleep(0)).
+        try:
+            await asyncio.sleep(0)
+        except BaseException:
+            coro.close()
+            raise
+        if self._shutting_down:
+            coro.close()
+            return False
         caller = asyncio.current_task()
         initial_cancelling = caller.cancelling() if caller is not None else 0
         task = asyncio.create_task(coro)
@@ -459,6 +469,15 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             await asyncio.gather(task, return_exceptions=True)
             return False
 
+    @staticmethod
+    def _safe_is_connected(client: BleakClient) -> bool | None:
+        """Read client.is_connected safely; return None if unreadable."""
+        try:
+            return bool(getattr(client, "is_connected", False))
+        except Exception as err:
+            _LOGGER.warning("Could not read BLE client is_connected state: %s", err)
+            return None
+
     async def _disconnect_client_shielded(self, client: BleakClient) -> bool:
         """Disconnect a client via a shared bounded shielded task per instance."""
         key = id(client)
@@ -468,7 +487,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 ok = True
                 cleared = False
                 try:
-                    if getattr(client, "is_connected", False):
+                    if self._safe_is_connected(client) is not False:
                         await asyncio.wait_for(
                             client.disconnect(), timeout=COMMAND_TIMEOUT
                         )
@@ -485,7 +504,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     ok = False
                     _LOGGER.warning("Failed to disconnect BLE client cleanly: %s", err)
                 finally:
-                    if getattr(client, "is_connected", False):
+                    if self._safe_is_connected(client) is not False:
                         ok = False
                     if self._client is client:
                         cleared = True
@@ -617,6 +636,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 self._mac_address, self._model_id, self._protocol,
             )
 
+            client: BleakClient | None = None
             try:
                 client = await establish_connection(
                     BleakClient,
@@ -629,8 +649,11 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     await self._disconnect_client_shielded(client)
                     return
                 self._client = client
-                self._is_connected = True
                 self._write_char_uuid = self._find_write_char()
+                if self._shutting_down:
+                    await self._disconnect_client_shielded(client)
+                    return
+                self._is_connected = True
                 _LOGGER.info(
                     "Connected to %s at %s (model: %s, protocol: %s)",
                     self._model.name, self._mac_address,
@@ -639,6 +662,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 self.async_set_updated_data({})
 
             except Exception as err:
+                if client is not None:
+                    await self._disconnect_client_shielded(client)
                 if self._shutting_down:
                     return
                 _LOGGER.warning(
@@ -646,10 +671,15 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     RECONNECT_INTERVAL, err,
                 )
                 self._is_connected = False
-                self._client = None
+                if self._client is client:
+                    self._client = None
                 self._write_char_uuid = None
                 self._ble_device = None
                 self._schedule_reconnect()
+            except BaseException:
+                if client is not None:
+                    await self._disconnect_client_shielded(client)
+                raise
 
     def _find_write_char(self) -> str | None:
         """Find the writable characteristic, preferring documented UUIDs (ffe1 / ffa1)."""
@@ -920,7 +950,17 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     if pending:
                         await asyncio.gather(*pending, return_exceptions=True)
                     if notify_task in done:
-                        notify_task.result()
+                        try:
+                            notify_task.result()
+                        except asyncio.CancelledError:
+                            _LOGGER.warning(
+                                "Hegii start_notify was cancelled by backend for session %s",
+                                session_id,
+                            )
+                            if self._hegii_active_session_id == session_id:
+                                self._hegii_active_session_id = None
+                            await self._disconnect_client_shielded(client)
+                            return None
                     else:
                         if abort_ev.is_set():
                             _LOGGER.debug(
@@ -1331,10 +1371,12 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     self._client = None
                     self._is_connected = False
                     self._write_char_uuid = None
+                    self.async_set_updated_data({})
                     await self._disconnect_client_shielded(stale)
                 else:
                     self._is_connected = False
                     self._write_char_uuid = None
+                    self.async_set_updated_data({})
                 return False
             finally:
                 if needs_reconnect and not self._shutting_down:

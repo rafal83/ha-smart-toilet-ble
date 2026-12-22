@@ -56,6 +56,11 @@ Paramètres > Appareils & services > Ajouter une intégration > "Smart Toilet BL
 2. Scanner ou saisir l'adresse MAC
 ```
 
+### Quick Start (English)
+1. **HACS**: Add `https://github.com/rafal83/ha-smart-toilet-ble` as a custom **Integration** repository (or `https://github.com/cold-snap/ha-smart-toilet-ble` branch `feat/hegii-protocol` before upstream merge), install **Smart Toilet BLE**, and restart Home Assistant.
+2. **Manual**: Copy `custom_components/smart_toilet_ble/` to `/config/custom_components/smart_toilet_ble/` and restart Home Assistant.
+3. **Configure**: Go to **Settings > Devices & services > Add integration > Smart Toilet BLE**, pick **DM**, **SKS**, or **Hegii Smart Toilet**, then scan or enter the MAC address. See [docs/HEGII_PROTOCOL.md](./docs/HEGII_PROTOCOL.md) for Hegii protocol details.
+
 ## Entités créées
 
 ### DM Smart Toilet
