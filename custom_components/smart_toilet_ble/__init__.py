@@ -59,10 +59,8 @@ from .hegii import (
     HEGII_CMD_BUTT_WASH,
     HEGII_CMD_COMFORT_WASH,
     HEGII_CMD_POWER_WASH,
-    HEGII_CMD_SYSTEM,
     HEGII_CMD_WATER_PRESSURE,
     HEGII_CMD_WOMEN_WASH,
-    HEGII_DIR_RESPONSE,
     HEGII_LEVEL_CMD_TO_KEY,
     HEGII_NOTIFY_UUID,
     HEGII_QUERY_SEQUENCE,
@@ -70,12 +68,10 @@ from .hegii import (
     HEGII_SUB_LEVEL,
     HEGII_SUB_VERSION,
     HEGII_SWITCH_CMD_BITS,
-    HEGII_WRITE_UUID,
     HegiiState,
-    apply_hegii_frame,
     build_hegii_frame,
-    parse_hegii_frame,
 )
+from .hegii_session import HegiiSession, HegiiSessionManager, safe_is_connected
 
 _HEGII_WASH_CMDS = frozenset({
     HEGII_CMD_BUTT_WASH,
@@ -339,18 +335,12 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
 
         # Hegii real-time state and on-demand session management
         self._hegii_state = HegiiState()
-        self._hegii_msg_id = 1
         self._hegii_last_ok: bool | None = None
         self._hegii_poll_interval = max(
             0, int(entry.data.get("poll_interval", HEGII_POLL_INTERVAL_DEFAULT))
         )
         self._hegii_poll_task: asyncio.Task | None = None
         self._hegii_init_task: asyncio.Task | None = None
-        self._hegii_reply_events: dict[int, asyncio.Event] = {}
-        self._hegii_abort_event: asyncio.Event | None = None
-        self._hegii_session_aborted = False
-        self._hegii_session_seq = 0
-        self._hegii_active_session_id: int | None = None
         self._hegii_last_device_info: tuple[str | None, str | None] = (None, None)
         self._shutting_down = False
         self._shutdown_task: asyncio.Task[None] | None = None
@@ -358,6 +348,24 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._close_tasks: dict[int, asyncio.Task[bool]] = {}
         self._failed_clients: dict[int, BleakClient] = {}
+        self._hegii_session_mgr = HegiiSessionManager(
+            address=self._mac_address,
+            state=self._hegii_state,
+            establish_fn=lambda *args, **kwargs: establish_connection(*args, **kwargs),
+            device_lookup=lambda addr: async_ble_device_from_address(
+                self.hass, addr, connectable=True
+            ),
+            disconnect_client=self._disconnect_client_shielded,
+            drain_and_retry=self._drain_and_retry_clients,
+            is_shutting_down=lambda: self._shutting_down,
+            get_current_client=lambda: self._client,
+            on_session_opened=self._on_hegii_session_opened,
+            on_version_updated=self._update_hegii_device_registry,
+            notify_state=self._safe_notify,
+            connect_timeout=lambda: HEGII_CONNECT_TIMEOUT,
+            command_timeout=lambda: COMMAND_TIMEOUT,
+            query_timeout=lambda: HEGII_QUERY_WAIT_TIMEOUT,
+        )
 
     @property
     def hegii_state(self) -> HegiiState:
@@ -399,27 +407,36 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
     def device_name(self) -> str:
         return self._device_name
 
+    def _safe_notify(self) -> None:
+        """Publish state updates without letting listener exceptions block cleanup."""
+        try:
+            self.async_set_updated_data({})
+        except Exception as err:
+            _LOGGER.warning(
+                "Listener error during state update for %s: %s",
+                self._mac_address,
+                err,
+            )
+
+    def _on_hegii_session_opened(self, client: BleakClient, write_uuid: str) -> None:
+        self._client = client
+        self._is_connected = True
+        self._write_char_uuid = write_uuid
+        self.async_set_updated_data({})
+
     def _handle_disconnect(
         self, client: BleakClient, session_id: int | None = None
     ) -> None:
         """Handle spontaneous BLE disconnect."""
         if self._protocol == PROTOCOL_HEGII:
-            if session_id is not None:
-                if session_id != self._hegii_active_session_id:
-                    return
-            elif client is not self._client:
+            if not self._hegii_session_mgr.handle_disconnect(
+                client, session_id=session_id
+            ):
                 return
-            _LOGGER.debug("Hegii BLE session closed for %s", self._mac_address)
-            self._hegii_session_aborted = True
-            self._hegii_active_session_id = None
             self._is_connected = False
             self._client = None
             self._write_char_uuid = None
-            if self._hegii_abort_event is not None:
-                self._hegii_abort_event.set()
-            for ev in list(self._hegii_reply_events.values()):
-                ev.set()
-            self.async_set_updated_data({})
+            self._safe_notify()
             return
         if self._shutting_down or client is not self._client:
             return
@@ -427,7 +444,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         self._is_connected = False
         self._client = None
         self._write_char_uuid = None
-        self.async_set_updated_data({})
+        self._safe_notify()
         self._schedule_reconnect()
 
     async def _run_owned_op(self, coro: Any) -> bool:
@@ -469,15 +486,6 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             await asyncio.gather(task, return_exceptions=True)
             return False
 
-    @staticmethod
-    def _safe_is_connected(client: BleakClient) -> bool | None:
-        """Read client.is_connected safely; return None if unreadable."""
-        try:
-            return bool(getattr(client, "is_connected", False))
-        except Exception as err:
-            _LOGGER.warning("Could not read BLE client is_connected state: %s", err)
-            return None
-
     async def _disconnect_client_shielded(self, client: BleakClient) -> bool:
         """Disconnect a client via a shared bounded shielded task per instance."""
         key = id(client)
@@ -487,7 +495,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 ok = True
                 cleared = False
                 try:
-                    if self._safe_is_connected(client) is not False:
+                    if safe_is_connected(client) is not False:
                         await asyncio.wait_for(
                             client.disconnect(), timeout=COMMAND_TIMEOUT
                         )
@@ -504,14 +512,14 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     ok = False
                     _LOGGER.warning("Failed to disconnect BLE client cleanly: %s", err)
                 finally:
-                    if self._safe_is_connected(client) is not False:
+                    if safe_is_connected(client) is not False:
                         ok = False
                     if self._client is client:
                         cleared = True
                         self._client = None
                         self._is_connected = False
                         self._write_char_uuid = None
-                        self._hegii_active_session_id = None
+                        self._hegii_session_mgr.active_session_id = None
                     if ok:
                         self._failed_clients.pop(key, None)
                     else:
@@ -519,7 +527,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                         if self._protocol == PROTOCOL_HEGII:
                             self._hegii_last_ok = False
                     if cleared or not ok:
-                        self.async_set_updated_data({})
+                        self._safe_notify()
                 return ok
 
             task = asyncio.create_task(_do_close())
@@ -749,7 +757,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             self._is_connected = False
             self._client = None
             self._write_char_uuid = None
-            self._hegii_active_session_id = None
+            self._hegii_session_mgr.active_session_id = None
             self._ble_device = None
 
             already_failed_ids = set(self._failed_clients.keys())
@@ -762,7 +770,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 _LOGGER.info("Disconnected from Smart Toilet")
             await self._drain_and_retry_clients(skip_ids=attempted_ids)
 
-        self.async_set_updated_data({})
+        self._safe_notify()
 
     async def async_disconnect(self) -> None:
         self._shutting_down = True
@@ -826,242 +834,6 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.debug("Could not update Hegii device registry entry: %s", err)
 
-    def _next_hegii_msg_id(self) -> int:
-        msg_id = self._hegii_msg_id
-        self._hegii_msg_id = (msg_id % 255) + 1
-        return msg_id
-
-    def _handle_hegii_notify(
-        self, session_id: int, _characteristic: Any, data: bytearray
-    ) -> None:
-        if session_id != self._hegii_active_session_id:
-            _LOGGER.debug(
-                "Ignoring stale Hegii notify for session %s (active=%s)",
-                session_id, self._hegii_active_session_id,
-            )
-            return
-        frame = parse_hegii_frame(data)
-        if frame is None:
-            _LOGGER.debug("Ignoring invalid Hegii notify frame: %s", bytes(data).hex())
-            return
-        if frame.direction != HEGII_DIR_RESPONSE:
-            _LOGGER.debug(
-                "Ignoring non-response Hegii frame dir=0x%02X cmd=0x%02X sub=0x%02X",
-                frame.direction, frame.cmd, frame.sub,
-            )
-            return
-        updated = apply_hegii_frame(self._hegii_state, frame)
-        _LOGGER.debug(
-            "Hegii notify session=%s cmd=0x%02X sub=0x%02X len=%d updated=%s",
-            session_id, frame.cmd, frame.sub, len(frame.body), updated,
-        )
-        if updated and frame.sub == HEGII_SUB_VERSION:
-            self._update_hegii_device_registry()
-        if frame.cmd == HEGII_CMD_SYSTEM and updated:
-            ev = self._hegii_reply_events.get(frame.sub)
-            if ev is not None:
-                ev.set()
-
-    def _find_hegii_chars(self, client: BleakClient) -> tuple[str | None, bool, str | None]:
-        write_uuid: str | None = None
-        use_response = False
-        notify_uuid: str | None = None
-        for service in client.services:
-            for char in service.characteristics:
-                cuuid = char.uuid.lower()
-                if cuuid == HEGII_WRITE_UUID.lower():
-                    write_uuid = char.uuid
-                    use_response = (
-                        "write" in char.properties
-                        and "write-without-response" not in char.properties
-                    )
-                elif cuuid == HEGII_NOTIFY_UUID.lower():
-                    notify_uuid = char.uuid
-        return write_uuid, use_response, notify_uuid
-
-    async def _hegii_open_session(self) -> tuple[BleakClient, str, bool, str | None] | None:
-        """Open a temporary Hegii BLE session (caller MUST hold _command_lock)."""
-        if self._shutting_down:
-            return None
-        if not await self._drain_and_retry_clients():
-            _LOGGER.warning(
-                "Aborting Hegii session open for %s: previous BLE client still connected",
-                self._mac_address,
-            )
-            return None
-        if self._shutting_down:
-            return None
-        ble_device = async_ble_device_from_address(
-            self.hass, self._mac_address, connectable=True
-        )
-        if ble_device is None:
-            _LOGGER.debug("Hegii BLE device %s not discovered yet", self._mac_address)
-            return None
-
-        self._hegii_session_aborted = False
-        self._hegii_session_seq += 1
-        session_id = self._hegii_session_seq
-        abort_ev = asyncio.Event()
-        self._hegii_abort_event = abort_ev
-        client = await establish_connection(
-            BleakClient,
-            ble_device,
-            self._mac_address,
-            disconnected_callback=lambda c, sid=session_id: self._handle_disconnect(
-                c, session_id=sid
-            ),
-            max_attempts=3,
-            timeout=HEGII_CONNECT_TIMEOUT,
-        )
-        try:
-            if self._shutting_down:
-                await self._disconnect_client_shielded(client)
-                return None
-
-            write_uuid, use_resp, notify_uuid = self._find_hegii_chars(client)
-            if not write_uuid:
-                await self._disconnect_client_shielded(client)
-                _LOGGER.error("Hegii write characteristic %s not found", HEGII_WRITE_UUID)
-                return None
-
-            # Bind session id BEFORE start_notify so an immediate auto-pushed
-            # 0xA6 0x07 frame is accepted while stale callbacks remain rejected.
-            self._hegii_active_session_id = session_id
-            if not client.is_connected or self._hegii_session_aborted:
-                self._hegii_active_session_id = None
-                await self._disconnect_client_shielded(client)
-                return None
-            if notify_uuid:
-                def _on_notify(ch: Any, data: bytearray) -> None:
-                    self._handle_hegii_notify(session_id, ch, data)
-
-                notify_task = asyncio.create_task(
-                    client.start_notify(notify_uuid, _on_notify)
-                )
-                abort_task = asyncio.create_task(abort_ev.wait())
-                try:
-                    done, pending = await asyncio.wait(
-                        {notify_task, abort_task},
-                        timeout=COMMAND_TIMEOUT,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for pending_task in pending:
-                        pending_task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if notify_task in done:
-                        try:
-                            notify_task.result()
-                        except asyncio.CancelledError:
-                            _LOGGER.warning(
-                                "Hegii start_notify was cancelled by backend for session %s",
-                                session_id,
-                            )
-                            if self._hegii_active_session_id == session_id:
-                                self._hegii_active_session_id = None
-                            await self._disconnect_client_shielded(client)
-                            return None
-                    else:
-                        if abort_ev.is_set():
-                            _LOGGER.debug(
-                                "Hegii start_notify aborted by disconnect for session %s",
-                                session_id,
-                            )
-                        else:
-                            _LOGGER.warning(
-                                "Timed out subscribing to Hegii notify after %.1fs",
-                                COMMAND_TIMEOUT,
-                            )
-                        if self._hegii_active_session_id == session_id:
-                            self._hegii_active_session_id = None
-                        await self._disconnect_client_shielded(client)
-                        return None
-                finally:
-                    for sub_task in (notify_task, abort_task):
-                        if not sub_task.done():
-                            sub_task.cancel()
-                    leftover = [t for t in (notify_task, abort_task) if not t.done()]
-                    if leftover:
-                        await asyncio.gather(*leftover, return_exceptions=True)
-
-            if self._shutting_down or self._hegii_session_aborted or not client.is_connected:
-                if self._hegii_active_session_id == session_id:
-                    self._hegii_active_session_id = None
-                await self._hegii_close_session(client, notify_uuid)
-                return None
-        except BaseException:
-            if self._hegii_active_session_id == session_id:
-                self._hegii_active_session_id = None
-            await self._disconnect_client_shielded(client)
-            raise
-        finally:
-            if self._hegii_abort_event is abort_ev:
-                self._hegii_abort_event = None
-
-        self._client = client
-        self._is_connected = True
-        self._write_char_uuid = write_uuid
-        self.async_set_updated_data({})
-        return client, write_uuid, use_resp, notify_uuid
-
-    async def _hegii_close_session(
-        self, client: BleakClient, notify_uuid: str | None
-    ) -> bool:
-        """Stop notify (bounded, cancellable) then disconnect via shielded task."""
-        if self._client is client:
-            self._hegii_active_session_id = None
-        close_ok = True
-        try:
-            if notify_uuid and getattr(client, "is_connected", False):
-                try:
-                    await asyncio.wait_for(
-                        client.stop_notify(notify_uuid), timeout=1.5
-                    )
-                except Exception as err:
-                    _LOGGER.debug("Failed to stop Hegii notify: %s", err)
-        finally:
-            close_ok = await self._disconnect_client_shielded(client)
-        return close_ok
-
-    async def _hegii_query_sub(
-        self,
-        client: BleakClient,
-        write_uuid: str,
-        use_resp: bool,
-        sub: int,
-        timeout: float | None = None,
-    ) -> bool:
-        if self._hegii_session_aborted or not client.is_connected:
-            return False
-        effective_timeout = HEGII_QUERY_WAIT_TIMEOUT if timeout is None else timeout
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + effective_timeout
-        ev = asyncio.Event()
-        self._hegii_reply_events[sub] = ev
-        try:
-            frame = build_hegii_frame(HEGII_CMD_SYSTEM, sub, msg_id=self._next_hegii_msg_id())
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                _LOGGER.debug("Hegii query timed out before write for 0xA6 0x%02X", sub)
-                return False
-            await asyncio.wait_for(
-                client.write_gatt_char(write_uuid, frame, response=use_resp),
-                timeout=min(COMMAND_TIMEOUT, remaining),
-            )
-            _LOGGER.debug("Hegii query sent (0xA6 0x%02X): %s", sub, frame.hex())
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                _LOGGER.debug("Hegii query timed out waiting for 0xA6 0x%02X", sub)
-                return False
-            await asyncio.wait_for(ev.wait(), timeout=remaining)
-            return not self._hegii_session_aborted and client.is_connected
-        except asyncio.TimeoutError:
-            _LOGGER.debug("Hegii query timed out for 0xA6 0x%02X", sub)
-            return False
-        finally:
-            if self._hegii_reply_events.get(sub) is ev:
-                self._hegii_reply_events.pop(sub, None)
-
     async def async_refresh_hegii(
         self, subs: tuple[int, ...] = HEGII_QUERY_SEQUENCE
     ) -> bool:
@@ -1076,7 +848,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         async with self._command_lock:
             if self._shutting_down:
                 return False
-            session = None
+            session_ref: HegiiSession | None = None
             ok = False
             succeeded: set[int] = set()
             want_ver = HEGII_SUB_VERSION in subs
@@ -1084,60 +856,63 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             # immediate auto-pushed 0xA6 0x07 frame on CCCD subscribe is never missed.
             ver_ev = asyncio.Event() if want_ver else None
             if ver_ev is not None:
-                self._hegii_reply_events[HEGII_SUB_VERSION] = ver_ev
+                self._hegii_session_mgr.reply_events[HEGII_SUB_VERSION] = ver_ev
             try:
-                session = await self._hegii_open_session()
-                if session is None:
-                    self._hegii_last_ok = False
-                    return False
-                client, write_uuid, use_resp, notify_uuid = session
-                if not notify_uuid:
-                    _LOGGER.error("Hegii notify characteristic %s not found", HEGII_NOTIFY_UUID)
-                    self._hegii_last_ok = False
-                    ok = False
-                else:
-                    auto_got_ver = False
-                    if ver_ev is not None:
-                        try:
-                            await asyncio.wait_for(ver_ev.wait(), timeout=0.6)
-                            if not self._hegii_session_aborted and client.is_connected:
-                                succeeded.add(HEGII_SUB_VERSION)
-                                auto_got_ver = True
-                        except asyncio.TimeoutError:
-                            auto_got_ver = False
-                    if ver_ev is not None and self._hegii_reply_events.get(HEGII_SUB_VERSION) is ver_ev:
-                        self._hegii_reply_events.pop(HEGII_SUB_VERSION, None)
+                async with self._hegii_session_mgr.open_session(
+                    self._handle_disconnect
+                ) as session:
+                    session_ref = session
+                    if session is None:
+                        self._hegii_last_ok = False
+                    elif not session.notify_uuid:
+                        _LOGGER.error(
+                            "Hegii notify characteristic %s not found",
+                            HEGII_NOTIFY_UUID,
+                        )
+                        self._hegii_last_ok = False
+                    else:
+                        auto_got_ver = False
+                        if ver_ev is not None:
+                            try:
+                                await asyncio.wait_for(ver_ev.wait(), timeout=0.6)
+                                if session.is_active():
+                                    succeeded.add(HEGII_SUB_VERSION)
+                                    auto_got_ver = True
+                            except asyncio.TimeoutError:
+                                auto_got_ver = False
+                        if (
+                            ver_ev is not None
+                            and self._hegii_session_mgr.reply_events.get(HEGII_SUB_VERSION)
+                            is ver_ev
+                        ):
+                            self._hegii_session_mgr.reply_events.pop(HEGII_SUB_VERSION, None)
 
-                    for sub in subs:
-                        if self._shutting_down or self._hegii_session_aborted or not client.is_connected:
-                            break
-                        if sub == HEGII_SUB_VERSION and auto_got_ver:
-                            continue
-                        if await self._hegii_query_sub(client, write_uuid, use_resp, sub):
-                            succeeded.add(sub)
-                        await asyncio.sleep(0.15)
+                        for sub in subs:
+                            if not session.is_active():
+                                break
+                            if sub == HEGII_SUB_VERSION and auto_got_ver:
+                                continue
+                            if await session.query_sub(sub):
+                                succeeded.add(sub)
+                            await asyncio.sleep(0.15)
 
-                    ok = (
-                        not self._shutting_down
-                        and not self._hegii_session_aborted
-                        and client.is_connected
-                        and all(s in succeeded for s in subs)
-                    )
-                    self._hegii_last_ok = ok
+                        ok = session.is_active() and all(s in succeeded for s in subs)
+                        self._hegii_last_ok = ok
             except Exception as err:
                 _LOGGER.warning("Hegii refresh failed for %s: %s", self._mac_address, err)
                 ok = False
                 self._hegii_last_ok = False
             finally:
-                if ver_ev is not None and self._hegii_reply_events.get(HEGII_SUB_VERSION) is ver_ev:
-                    self._hegii_reply_events.pop(HEGII_SUB_VERSION, None)
-                close_ok = True
-                if session is not None:
-                    close_ok = await self._hegii_close_session(session[0], session[3])
-                if not close_ok:
+                if (
+                    ver_ev is not None
+                    and self._hegii_session_mgr.reply_events.get(HEGII_SUB_VERSION)
+                    is ver_ev
+                ):
+                    self._hegii_session_mgr.reply_events.pop(HEGII_SUB_VERSION, None)
+                if session_ref is not None and not session_ref.close_ok:
                     ok = False
                     self._hegii_last_ok = False
-                self.async_set_updated_data({})
+                self._safe_notify()
             return ok
 
     async def _send_hegii_command(self, function: int, param1: int | None) -> bool:
@@ -1157,126 +932,147 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         async with self._command_lock:
             if self._shutting_down:
                 return False
-            session = None
+            session_ref: HegiiSession | None = None
             confirmed = False
             level_write_pending: str | None = None
             switch_bit_pending: int | None = None
             try:
-                session = await self._hegii_open_session()
-                if session is None:
-                    self._hegii_last_ok = False
-                    return False
-                client, write_uuid, use_resp, notify_uuid = session
-
-                # Always re-query 0xA6 0x04 inside this session before implicit
-                # wash/dry actions and strictly validate live bounds.
-                val: int | None = None
-                if param1 is None:
-                    if function in _HEGII_WASH_CMDS:
-                        if not notify_uuid or not await self._hegii_query_sub(
-                            client, write_uuid, use_resp, HEGII_SUB_LEVEL
-                        ):
-                            _LOGGER.warning("Cannot run Hegii wash: live pressure read failed")
-                            self._hegii_last_ok = False
-                        else:
-                            raw_pressure = self._hegii_state.levels.get("pressure")
-                            val = self._validate_hegii_live_level(raw_pressure, 1, 5)
-                            if val is None:
-                                _LOGGER.warning(
-                                    "Cannot run Hegii wash: invalid live pressure value %r",
-                                    raw_pressure,
-                                )
-                                self._hegii_last_ok = False
-                    elif function == HEGII_CMD_BLOW_DRY:
-                        if not notify_uuid or not await self._hegii_query_sub(
-                            client, write_uuid, use_resp, HEGII_SUB_LEVEL
-                        ):
-                            _LOGGER.warning("Cannot run Hegii blow dry: live wind temp read failed")
-                            self._hegii_last_ok = False
-                        else:
-                            raw_wind = self._hegii_state.levels.get("wind_temp")
-                            val = self._validate_hegii_live_level(raw_wind, 0, 5)
-                            if val is None:
-                                _LOGGER.warning(
-                                    "Cannot run Hegii blow dry: invalid live wind_temp value %r",
-                                    raw_wind,
-                                )
-                                self._hegii_last_ok = False
-                    else:
-                        val = 1
-                else:
-                    val = int(param1)
-
-                if val is not None:
-                    if not (0 <= function <= 0xFF and 0 <= val <= 0xFF):
-                        _LOGGER.error("Invalid Hegii command/value: cmd=%s val=%s", function, val)
+                async with self._hegii_session_mgr.open_session(
+                    self._handle_disconnect
+                ) as session:
+                    session_ref = session
+                    if session is None:
                         self._hegii_last_ok = False
                     else:
-                        frame = build_hegii_frame(function, val, msg_id=self._next_hegii_msg_id())
-                        if function in HEGII_LEVEL_CMD_TO_KEY:
-                            level_write_pending = HEGII_LEVEL_CMD_TO_KEY[function]
-                        elif function in HEGII_SWITCH_CMD_BITS:
-                            switch_bit_pending = HEGII_SWITCH_CMD_BITS[function]
-                        await asyncio.wait_for(
-                            client.write_gatt_char(write_uuid, frame, response=use_resp),
-                            timeout=COMMAND_TIMEOUT,
-                        )
-                        _LOGGER.debug("Hegii command sent (0x%02X 0x%02X): %s", function, val, frame.hex())
-
-                        if self._shutting_down or self._hegii_session_aborted or not client.is_connected:
-                            _LOGGER.warning("Hegii disconnected during command 0x%02X", function)
-                            self._hegii_last_ok = False
-                        elif function in HEGII_SWITCH_CMD_BITS:
-                            # Hegii does not emit an immediate ACK; poll and verify returned state.
-                            if not notify_uuid:
-                                confirmed = False
-                            else:
-                                await asyncio.sleep(HEGII_POST_WRITE_DELAY)
-                                queried = await self._hegii_query_sub(
-                                    client, write_uuid, use_resp, HEGII_SUB_AUTO_SET
-                                )
-                                if queried:
-                                    switch_bit_pending = None
-                                bit_idx = HEGII_SWITCH_CMD_BITS[function]
-                                mask = self._hegii_state.auto_set_mask
-                                actual = ((mask >> bit_idx) & 1) if mask is not None else None
-                                expected = val & 1
-                                confirmed = queried and actual == expected
-                                if not confirmed:
+                        # Always re-query 0xA6 0x04 inside this session before implicit
+                        # wash/dry actions and strictly validate live bounds.
+                        val: int | None = None
+                        if param1 is None:
+                            if function in _HEGII_WASH_CMDS:
+                                if not session.notify_uuid or not await session.query_sub(
+                                    HEGII_SUB_LEVEL
+                                ):
                                     _LOGGER.warning(
-                                        "Hegii switch 0x%02X write not confirmed (expected bit%d=%d, actual=%s)",
-                                        function, bit_idx, expected, actual,
+                                        "Cannot run Hegii wash: live pressure read failed"
                                     )
-                            self._hegii_last_ok = confirmed
-                        elif function in HEGII_LEVEL_CMD_TO_KEY:
-                            key = HEGII_LEVEL_CMD_TO_KEY[function]
-                            if not notify_uuid:
-                                confirmed = False
-                            else:
-                                await asyncio.sleep(HEGII_POST_WRITE_DELAY)
-                                queried = await self._hegii_query_sub(
-                                    client, write_uuid, use_resp, HEGII_SUB_LEVEL
-                                )
-                                if queried:
-                                    level_write_pending = None
-                                actual = self._hegii_state.levels.get(key)
-                                confirmed = queried and actual == val
-                                if not confirmed:
+                                    self._hegii_last_ok = False
+                                else:
+                                    raw_pressure = self._hegii_state.levels.get("pressure")
+                                    val = self._validate_hegii_live_level(raw_pressure, 1, 5)
+                                    if val is None:
+                                        _LOGGER.warning(
+                                            "Cannot run Hegii wash: invalid live pressure value %r",
+                                            raw_pressure,
+                                        )
+                                        self._hegii_last_ok = False
+                            elif function == HEGII_CMD_BLOW_DRY:
+                                if not session.notify_uuid or not await session.query_sub(
+                                    HEGII_SUB_LEVEL
+                                ):
                                     _LOGGER.warning(
-                                        "Hegii level 0x%02X write not confirmed (expected %s=%d, actual=%s)",
-                                        function, key, val, actual,
+                                        "Cannot run Hegii blow dry: live wind temp read failed"
                                     )
-                            self._hegii_last_ok = confirmed
+                                    self._hegii_last_ok = False
+                                else:
+                                    raw_wind = self._hegii_state.levels.get("wind_temp")
+                                    val = self._validate_hegii_live_level(raw_wind, 0, 5)
+                                    if val is None:
+                                        _LOGGER.warning(
+                                            "Cannot run Hegii blow dry: invalid live wind_temp value %r",
+                                            raw_wind,
+                                        )
+                                        self._hegii_last_ok = False
+                            else:
+                                val = 1
                         else:
-                            await asyncio.sleep(0.2)
-                            confirmed = (
-                                not self._shutting_down
-                                and not self._hegii_session_aborted
-                                and client.is_connected
-                            )
-                            self._hegii_last_ok = confirmed
+                            val = int(param1)
+
+                        if val is not None:
+                            if not (0 <= function <= 0xFF and 0 <= val <= 0xFF):
+                                _LOGGER.error(
+                                    "Invalid Hegii command/value: cmd=%s val=%s",
+                                    function,
+                                    val,
+                                )
+                                self._hegii_last_ok = False
+                            else:
+                                frame = build_hegii_frame(
+                                    function,
+                                    val,
+                                    msg_id=self._hegii_session_mgr.next_msg_id(),
+                                )
+                                if function in HEGII_LEVEL_CMD_TO_KEY:
+                                    level_write_pending = HEGII_LEVEL_CMD_TO_KEY[function]
+                                elif function in HEGII_SWITCH_CMD_BITS:
+                                    switch_bit_pending = HEGII_SWITCH_CMD_BITS[function]
+                                await session.write_command(frame)
+                                _LOGGER.debug(
+                                    "Hegii command sent (0x%02X 0x%02X): %s",
+                                    function,
+                                    val,
+                                    frame.hex(),
+                                )
+
+                                if not session.is_active():
+                                    _LOGGER.warning(
+                                        "Hegii disconnected during command 0x%02X",
+                                        function,
+                                    )
+                                    self._hegii_last_ok = False
+                                elif function in HEGII_SWITCH_CMD_BITS:
+                                    # Hegii does not emit an immediate ACK; poll and verify returned state.
+                                    if not session.notify_uuid:
+                                        confirmed = False
+                                    else:
+                                        await asyncio.sleep(HEGII_POST_WRITE_DELAY)
+                                        queried = await session.query_sub(HEGII_SUB_AUTO_SET)
+                                        if queried:
+                                            switch_bit_pending = None
+                                        bit_idx = HEGII_SWITCH_CMD_BITS[function]
+                                        mask = self._hegii_state.auto_set_mask
+                                        actual = ((mask >> bit_idx) & 1) if mask is not None else None
+                                        expected = val & 1
+                                        confirmed = queried and actual == expected
+                                        if not confirmed:
+                                            _LOGGER.warning(
+                                                "Hegii switch 0x%02X write not confirmed (expected bit%d=%d, actual=%s)",
+                                                function,
+                                                bit_idx,
+                                                expected,
+                                                actual,
+                                            )
+                                    self._hegii_last_ok = confirmed
+                                elif function in HEGII_LEVEL_CMD_TO_KEY:
+                                    key = HEGII_LEVEL_CMD_TO_KEY[function]
+                                    if not session.notify_uuid:
+                                        confirmed = False
+                                    else:
+                                        await asyncio.sleep(HEGII_POST_WRITE_DELAY)
+                                        queried = await session.query_sub(HEGII_SUB_LEVEL)
+                                        if queried:
+                                            level_write_pending = None
+                                        actual = self._hegii_state.levels.get(key)
+                                        confirmed = queried and actual == val
+                                        if not confirmed:
+                                            _LOGGER.warning(
+                                                "Hegii level 0x%02X write not confirmed (expected %s=%d, actual=%s)",
+                                                function,
+                                                key,
+                                                val,
+                                                actual,
+                                            )
+                                    self._hegii_last_ok = confirmed
+                                else:
+                                    await asyncio.sleep(0.2)
+                                    confirmed = session.is_active()
+                                    self._hegii_last_ok = confirmed
             except Exception as err:
-                _LOGGER.warning("Hegii command 0x%02X failed for %s: %s", function, self._mac_address, err)
+                _LOGGER.warning(
+                    "Hegii command 0x%02X failed for %s: %s",
+                    function,
+                    self._mac_address,
+                    err,
+                )
                 confirmed = False
                 self._hegii_last_ok = False
             finally:
@@ -1284,51 +1080,40 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     self._hegii_state.levels.pop(level_write_pending, None)
                 if switch_bit_pending is not None:
                     self._hegii_state.invalid_switch_bits.add(switch_bit_pending)
-                close_ok = True
-                if session is not None:
-                    close_ok = await self._hegii_close_session(session[0], session[3])
-                if not close_ok:
+                if session_ref is not None and not session_ref.close_ok:
                     confirmed = False
                     self._hegii_last_ok = False
-                self.async_set_updated_data({})
+                self._safe_notify()
             return confirmed
 
     async def _send_hegii_raw_impl(self, command: bytes) -> bool:
         async with self._command_lock:
             if self._shutting_down:
                 return False
-            session = None
+            session_ref: HegiiSession | None = None
             ok = False
             try:
-                session = await self._hegii_open_session()
-                if session is None:
-                    self._hegii_last_ok = False
-                    return False
-                client, write_uuid, use_resp, _notify_uuid = session
-                await asyncio.wait_for(
-                    client.write_gatt_char(write_uuid, command, response=use_resp),
-                    timeout=COMMAND_TIMEOUT,
-                )
-                _LOGGER.debug("Hegii raw command sent: %s", command.hex())
-                await asyncio.sleep(0.2)
-                ok = (
-                    not self._shutting_down
-                    and not self._hegii_session_aborted
-                    and client.is_connected
-                )
-                self._hegii_last_ok = ok
+                async with self._hegii_session_mgr.open_session(
+                    self._handle_disconnect
+                ) as session:
+                    session_ref = session
+                    if session is None:
+                        self._hegii_last_ok = False
+                    else:
+                        await session.write_command(command)
+                        _LOGGER.debug("Hegii raw command sent: %s", command.hex())
+                        await asyncio.sleep(0.2)
+                        ok = session.is_active()
+                        self._hegii_last_ok = ok
             except Exception as err:
                 _LOGGER.warning("Failed to send Hegii raw command: %s", err)
                 ok = False
                 self._hegii_last_ok = False
             finally:
-                close_ok = True
-                if session is not None:
-                    close_ok = await self._hegii_close_session(session[0], session[3])
-                if not close_ok:
+                if session_ref is not None and not session_ref.close_ok:
                     ok = False
                     self._hegii_last_ok = False
-                self.async_set_updated_data({})
+                self._safe_notify()
             return ok
 
     async def _send_dm_sks_raw_impl(self, command: bytes) -> bool:
