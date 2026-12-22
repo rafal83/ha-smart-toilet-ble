@@ -1,5 +1,7 @@
 # Smart Toilet BLE - Home Assistant Integration
 
+[中文说明](./README.zh-CN.md) · [Hegii Protocol (EN)](./docs/HEGII_PROTOCOL.md) · [恒洁 BLE 协议文档（中文）](./docs/HEGII_PROTOCOL.zh-CN.md)
+
 Intégration Home Assistant pour contrôler vos WC intelligents via BLE. Supporte plusieurs protocoles et marques.
 
 [![HACS Badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
@@ -14,9 +16,10 @@ Intégration Home Assistant pour contrôler vos WC intelligents via BLE. Support
 - **Configuration via UI** (pas de YAML)
 - **Scan BLE** intégré pour trouver vos WC
 - **Reconnexion automatique** avec `bleak-retry-connector`
-- **2 protocoles supportés** : DM (DM-Toilet-Control) et SKS (com.sks.toilet)
+- **3 protocoles supportés** : DM (DM-Toilet-Control), SKS (com.sks.toilet) et **Hegii (恒洁, `0x2E00/0x2E10/0x2E11`)**
+- **Retour d'état réel pour Hegii** : notifications BLE (`0x2E10`), lecture de confirmation après écriture, et connexions à la demande pour ne pas bloquer l'application mobile
 - **Lumière ambiante** avec RGB, luminosité et 7 modes d'effets, envoyée en une seule trame BLE
-- **UI multilingue** : interface et noms d'entités en français et anglais (fr/en)
+- **UI multilingue** : interface et noms d'entités en français, anglais et chinois simplifié (`fr` / `en` / `zh-Hans`)
 - **Section "Configuration"** dans HA pour ranger les réglages avancés à part des contrôles
 - **Support multi-WC**
 
@@ -33,6 +36,7 @@ Intégration Home Assistant pour contrôler vos WC intelligents via BLE. Support
 |--------|-----------|---------------|-------------|
 | **DM Smart Toilet** | DM (`0xAA`, 8 octets fixes) | DM-Toilet-Control v1.0.6 | WC protocole DM. Codes function reverse-engineered depuis l'APK officielle. |
 | **SKS Smart Toilet** | SKS (`0x33`, taille variable) | com.sks.toilet v1.1.3 | WC SKS avec fonctions étendues (aroma, sterilization, presets, etc.). |
+| **Hegii Smart Toilet** | Hegii (`0xAA`, `0x2E00/0x2E10/0x2E11`) | 恒洁云 | Vérifié matériellement sur `H5_HCE890A01` (Main `V115` / Recv `V108`). Support best-effort pour **195** identifiants `(mainType, subType)` Hegii. Retour d'état réel via notify + sessions à la demande. Voir [docs/HEGII_PROTOCOL.md](./docs/HEGII_PROTOCOL.md). |
 
 ## Installation Rapide
 
@@ -77,6 +81,18 @@ Paramètres > Appareils & services > Ajouter une intégration > "Smart Toilet BL
 | `number` | 6 | Configuration | Radar Level, Flush Level, Cover/Ring Force, Post-Leave Flush Time, Auto Close Delay |
 | `sensor` | 1 | Diagnostic | État de connexion |
 
+### Hegii Smart Toilet (恒洁)
+
+| Type | Nb | Catégorie | Exemples |
+|------|----|-----------|----------|
+| `button` | 16 | Contrôles / Diag | Full / Small Flush, Stop, Cover / Ring / Close Cover, Wash variantes, Blow Dry, Night Light Trigger, Foam, Nozzle Clean, Refresh |
+| `switch` | 3 | Contrôles | Ambient / Decorative Light (`0x2F`), Energy Saving (`0x26`), Auto Night Light (`0x25`) — état réel via `0xA6 0x05` |
+| `switch` | 13 | Configuration | Auto Open Cover, Auto Flush, Smart Seat Temp, Electrolyzed Water, Deodorizer, Silent Mode (inversé), Foot Sensor, Moisturize, Holiday, Close Lid Flush, Auto Foam, Anti-Scale Tube, Urine Flush |
+| `number` | 6 | Contrôles / Config | Seat / Water / Wind Temperature (`0–5`), Water Pressure / Nozzle Position (`1–5`), Radar Level (`1–5`, config) — état réel via `0xA6 0x04` |
+| `sensor` | 17 | Mesures / Diag | Connexion (`Connected` / `Standby` / `Disconnected`), températures réelles (siège, eau entrée/sortie, séchoir, ambiante), jours sous tension, chasses, code erreur, modèle détecté (+ diagnostics désactivés par défaut) |
+
+> **Hegii safety note**: Never power-cycle a smart toilet via a smart plug, and do not automate flush, wash, or blow-dry actions. Use `poll_interval` in Options (`300s` default, `0` to disable background polling) — connections are opened on demand and released immediately so the mobile app stays usable. See [docs/HEGII_PROTOCOL.md](./docs/HEGII_PROTOCOL.md) / [docs/HEGII_PROTOCOL.zh-CN.md](./docs/HEGII_PROTOCOL.zh-CN.md).
+
 ## Exemple de Dashboard
 
 ```yaml
@@ -119,6 +135,7 @@ Les noms d'entités sont localisés via le système de traductions de Home Assis
 
 - `translations/en.json` (anglais — par défaut)
 - `translations/fr.json` (français)
+- `translations/zh-Hans.json` (chinois simplifié)
 
 HA choisit automatiquement la bonne langue selon le profil utilisateur. Pour ajouter une langue, créer `translations/<code>.json` avec la même structure.
 

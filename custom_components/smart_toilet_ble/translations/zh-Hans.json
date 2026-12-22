@@ -1,0 +1,433 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Smart Toilet BLE - 选择型号",
+        "description": "请选择马桶型号（决定所使用的 BLE 协议与指令）。\n\n当前支持 {model_count} 类协议/型号。",
+        "data": {
+          "model": "马桶型号"
+        }
+      },
+      "device": {
+        "title": "选择设备",
+        "description": "已发现 {device_count} 个 BLE 设备。请选择你的马桶或手动输入 MAC 地址。",
+        "data": {
+          "device_selection": "选择设备"
+        }
+      },
+      "manual": {
+        "title": "手动输入 MAC 地址",
+        "description": "请手动输入马桶的蓝牙 MAC 地址。\n\n可通过以下方式获取：\n1. nRF Connect 扫描 BLE 设备\n2. 原厂 App / 小程序\n3. Home Assistant 中运行 bluetoothctl",
+        "data": {
+          "name": "名称",
+          "mac_address": "MAC 地址（例如：AA:BB:CC:DD:EE:FF）"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "发现智能马桶 BLE 设备",
+        "description": "检测到设备：{name}（{address}）。请确认型号和名称。",
+        "data": {
+          "name": "名称",
+          "model": "马桶型号"
+        }
+      }
+    },
+    "error": {
+      "invalid_mac": "MAC 地址格式无效，请使用 AA:BB:CC:DD:EE:FF",
+      "already_configured": "该马桶已经配置过了。",
+      "unknown": "发生未知错误。"
+    },
+    "abort": {
+      "already_configured": "该马桶已经配置过了。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "智能马桶选项",
+        "data": {
+          "name": "设备名称",
+          "model": "马桶型号",
+          "poll_interval": "后台轮询间隔（秒，0 表示禁用，仅恒洁生效）"
+        }
+      }
+    }
+  },
+  "entity": {
+    "button": {
+      "power": {
+        "name": "电源"
+      },
+      "light": {
+        "name": "照明灯"
+      },
+      "eco": {
+        "name": "节能模式"
+      },
+      "foam": {
+        "name": "泡沫盾"
+      },
+      "auto_mode": {
+        "name": "自动模式"
+      },
+      "stop": {
+        "name": "停止"
+      },
+      "self_clean": {
+        "name": "自洁"
+      },
+      "flush": {
+        "name": "大冲/冲水"
+      },
+      "small_flush": {
+        "name": "小冲/静冲"
+      },
+      "blow_dry": {
+        "name": "烘干"
+      },
+      "women_wash": {
+        "name": "妇洗"
+      },
+      "butt_wash": {
+        "name": "臀洗"
+      },
+      "child_wash": {
+        "name": "儿童洗"
+      },
+      "assisted_wash": {
+        "name": "助便洗"
+      },
+      "one_click_clean": {
+        "name": "一键全自动"
+      },
+      "moving_wash": {
+        "name": "移动清洗"
+      },
+      "massage": {
+        "name": "按摩"
+      },
+      "water_pattern": {
+        "name": "水型切换"
+      },
+      "cover": {
+        "name": "翻盖"
+      },
+      "ring": {
+        "name": "翻圈"
+      },
+      "night_light": {
+        "name": "夜灯触发"
+      },
+      "ambient_light": {
+        "name": "氛围灯"
+      },
+      "aromatherapy": {
+        "name": "香薰"
+      },
+      "sterilization": {
+        "name": "杀菌"
+      },
+      "infrared_therapy": {
+        "name": "红外理疗"
+      },
+      "user_1": {
+        "name": "用户预设 1"
+      },
+      "user_2": {
+        "name": "用户预设 2"
+      },
+      "lid_open_force_plus": {
+        "name": "开盖力度 +"
+      },
+      "lid_open_force_minus": {
+        "name": "开盖力度 -"
+      },
+      "lid_close_force_plus": {
+        "name": "关盖力度 +"
+      },
+      "lid_close_force_minus": {
+        "name": "关盖力度 -"
+      },
+      "ring_open_force_plus": {
+        "name": "开圈力度 +"
+      },
+      "ring_open_force_minus": {
+        "name": "开圈力度 -"
+      },
+      "ring_close_force_plus": {
+        "name": "关圈力度 +"
+      },
+      "ring_close_force_minus": {
+        "name": "关圈力度 -"
+      },
+      "volume_plus": {
+        "name": "音量 +"
+      },
+      "volume_minus": {
+        "name": "音量 -"
+      },
+      "flush_time_plus": {
+        "name": "冲水时长 +"
+      },
+      "flush_time_minus": {
+        "name": "冲水时长 -"
+      },
+      "radar_plus": {
+        "name": "雷达灵敏度 +"
+      },
+      "radar_minus": {
+        "name": "雷达灵敏度 -"
+      },
+      "auto_close_plus": {
+        "name": "自动关盖延时 +"
+      },
+      "auto_close_minus": {
+        "name": "自动关盖延时 -"
+      },
+      "refresh": {
+        "name": "刷新状态"
+      },
+      "close_cover": {
+        "name": "关盖"
+      },
+      "comfort_wash": {
+        "name": "舒沐洗"
+      },
+      "power_wash": {
+        "name": "劲洗"
+      },
+      "nozzle_clean": {
+        "name": "喷头清洗"
+      }
+    },
+    "switch": {
+      "auto_flush": {
+        "name": "自动冲水"
+      },
+      "auto_foam": {
+        "name": "自动泡沫盾"
+      },
+      "auto_night_light": {
+        "name": "人感夜灯"
+      },
+      "aging_mode": {
+        "name": "适老模式"
+      },
+      "virtual_seat": {
+        "name": "虚拟着座"
+      },
+      "user_1": {
+        "name": "用户预设 1"
+      },
+      "user_2": {
+        "name": "用户预设 2"
+      },
+      "foam": {
+        "name": "泡沫盾"
+      },
+      "dry": {
+        "name": "烘干"
+      },
+      "cover": {
+        "name": "翻盖"
+      },
+      "ring": {
+        "name": "翻圈"
+      },
+      "auto_aroma": {
+        "name": "自动香薰"
+      },
+      "timed_aroma": {
+        "name": "定时香薰"
+      },
+      "auto_ambient_light": {
+        "name": "自动氛围灯"
+      },
+      "auto_deodorizer": {
+        "name": "除臭功能"
+      },
+      "flush_on_leave": {
+        "name": "离座冲水"
+      },
+      "all_season_heat": {
+        "name": "四季温感"
+      },
+      "moisturize": {
+        "name": "自动润瓷"
+      },
+      "radar": {
+        "name": "雷达感应"
+      },
+      "foot_sensor": {
+        "name": "脚感"
+      },
+      "foot_sensor_cover": {
+        "name": "脚感翻盖/翻圈"
+      },
+      "energy_saving": {
+        "name": "节能模式"
+      },
+      "commercial_mode": {
+        "name": "商用模式"
+      },
+      "buzzer": {
+        "name": "蜂鸣器"
+      },
+      "display": {
+        "name": "显示屏"
+      },
+      "lid_flush": {
+        "name": "关盖冲水"
+      },
+      "lid_first_flush": {
+        "name": "先关盖后冲水"
+      },
+      "auto_ceramic_sterilize": {
+        "name": "自动陶瓷杀菌"
+      },
+      "auto_nozzle_sterilize": {
+        "name": "自动喷嘴杀菌"
+      },
+      "auto_water_sterilize": {
+        "name": "自动水路杀菌"
+      },
+      "ambient_light": {
+        "name": "装饰灯/氛围灯"
+      },
+      "auto_open_cover": {
+        "name": "感应翻盖"
+      },
+      "smart_seat_temp": {
+        "name": "智感座温"
+      },
+      "electrolyzed_water": {
+        "name": "电解水"
+      },
+      "silent_mode": {
+        "name": "静音模式"
+      },
+      "holiday_mode": {
+        "name": "度假模式"
+      },
+      "close_cover_flush": {
+        "name": "关盖冲水"
+      },
+      "empty_clean_tube": {
+        "name": "管路自动阻垢"
+      },
+      "male_urine_flush": {
+        "name": "智感即冲/小便冲水"
+      }
+    },
+    "number": {
+      "seat_temp": {
+        "name": "座温档位"
+      },
+      "water_temp": {
+        "name": "水温档位"
+      },
+      "wind_temp": {
+        "name": "风温档位"
+      },
+      "pressure": {
+        "name": "水压档位"
+      },
+      "position": {
+        "name": "喷头位置"
+      },
+      "wind_speed": {
+        "name": "风速档位"
+      },
+      "radar_level": {
+        "name": "雷达档位"
+      },
+      "flush_level": {
+        "name": "冲水档位"
+      },
+      "cover_force": {
+        "name": "翻盖力度"
+      },
+      "ring_force": {
+        "name": "翻圈力度"
+      },
+      "post_leave_flush_time": {
+        "name": "离座冲水延时"
+      },
+      "auto_close_delay": {
+        "name": "自动关盖延时"
+      }
+    },
+    "sensor": {
+      "connection": {
+        "name": "连接状态"
+      },
+      "seat_temp_actual": {
+        "name": "座圈实时温度"
+      },
+      "in_water_temp": {
+        "name": "进水水温"
+      },
+      "out_water_temp": {
+        "name": "出水水温"
+      },
+      "dry_temp_actual": {
+        "name": "烘干实时温度"
+      },
+      "env_temp": {
+        "name": "环境温度"
+      },
+      "power_on_days": {
+        "name": "通电天数"
+      },
+      "flush_count": {
+        "name": "冲水次数"
+      },
+      "error_code": {
+        "name": "故障码"
+      },
+      "detected_model": {
+        "name": "识别型号"
+      },
+      "butt_wash_count": {
+        "name": "臀洗次数"
+      },
+      "women_wash_count": {
+        "name": "妇洗次数"
+      },
+      "dry_count": {
+        "name": "烘干次数"
+      },
+      "radar_distance": {
+        "name": "雷达感应距离"
+      },
+      "cover_ring_state": {
+        "name": "翻盖/翻圈状态"
+      },
+      "seat_status_raw": {
+        "name": "着座状态（原始值）"
+      },
+      "flush_state_raw": {
+        "name": "冲水状态（原始值）"
+      }
+    },
+    "select": {
+      "light_mode": {
+        "name": "灯光模式",
+        "state": {
+          "static": "常亮",
+          "flashing": "闪烁",
+          "breathing": "呼吸",
+          "running_water": "流水",
+          "colorful_running": "七彩流水",
+          "colorful_gradient": "七彩渐变",
+          "welcome": "迎宾"
+        }
+      }
+    },
+    "light": {
+      "ambient": {
+        "name": "氛围灯"
+      }
+    }
+  }
+}

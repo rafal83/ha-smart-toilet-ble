@@ -19,6 +19,7 @@ send_command:
       selector:
         select:
           mode: dropdown
+          custom_value: true
           options:
             # Basic
             - label: "🔌 Power"

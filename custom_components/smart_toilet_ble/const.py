@@ -4,6 +4,49 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from .hegii import (
+    HEGII_CMD_AMBIENT_LIGHT,
+    HEGII_CMD_AUTO_DEODORIZER,
+    HEGII_CMD_AUTO_FLUSH,
+    HEGII_CMD_AUTO_FOAM,
+    HEGII_CMD_AUTO_NIGHT_LIGHT,
+    HEGII_CMD_AUTO_OPEN_COVER,
+    HEGII_CMD_BLOW_DRY,
+    HEGII_CMD_BUTT_WASH,
+    HEGII_CMD_BUZZER,
+    HEGII_CMD_CLOSE_COVER,
+    HEGII_CMD_CLOSE_COVER_FLUSH,
+    HEGII_CMD_COMFORT_WASH,
+    HEGII_CMD_COVER,
+    HEGII_CMD_ELECTROLYZED_WATER,
+    HEGII_CMD_EMPTY_CLEAN_TUBE,
+    HEGII_CMD_ENERGY_SAVING,
+    HEGII_CMD_FLUSH,
+    HEGII_CMD_FOAM,
+    HEGII_CMD_FOOT_SENSOR,
+    HEGII_CMD_HOLIDAY_MODE,
+    HEGII_CMD_MALE_URINE_FLUSH,
+    HEGII_CMD_MOISTURIZE,
+    HEGII_CMD_MOVE_CLEAN,
+    HEGII_CMD_NIGHT_LIGHT,
+    HEGII_CMD_NOZZLE_CLEAN,
+    HEGII_CMD_POSITION,
+    HEGII_CMD_POWER_WASH,
+    HEGII_CMD_RADAR_LEVEL,
+    HEGII_CMD_RING,
+    HEGII_CMD_SEAT_TEMP,
+    HEGII_CMD_SMALL_FLUSH,
+    HEGII_CMD_SMART_SEAT_TEMP,
+    HEGII_CMD_STOP,
+    HEGII_CMD_WATER_PRESSURE,
+    HEGII_CMD_WATER_TEMP,
+    HEGII_CMD_WIND_TEMP,
+    HEGII_CMD_WOMEN_WASH,
+    HEGII_NOTIFY_UUID,
+    HEGII_SERVICE_UUID,
+    HEGII_WRITE_UUID,
+)
+
 
 DOMAIN = "smart_toilet_ble"
 MANUFACTURER = "Smart Toilet"
@@ -50,6 +93,13 @@ SKS_FUNC_QUERY = 0x33
 SKS_FUNC_JICUN_READ = 0x05
 SKS_FUNC_JICUN_WRITE = 0x06
 
+# Hegii Protocol (恒洁云 mini-program, 0x2E00/0x2E10/0x2E11)
+PROTOCOL_HEGII = "hegii"
+HEGII_POLL_INTERVAL_DEFAULT = 300
+HEGII_POST_WRITE_DELAY = 0.8
+HEGII_QUERY_WAIT_TIMEOUT = 2.5
+HEGII_CONNECT_TIMEOUT = 15.0
+
 # DM ambient light (type 0x03) — l'app envoie une seule trame:
 #   [0xAA, 0x08, 0x03, mode|0x80, R*lightness/100, G*lightness/100, B*lightness/100, sum]
 # Bit 7 (0x80) du mode = light ON. Sans ce bit = light OFF.
@@ -93,7 +143,7 @@ class ToiletCommand:
     name: str
     label: str
     function: int
-    param: int
+    param: int | None
     category: str = "basic"
 
 
@@ -118,6 +168,7 @@ class ToiletModel:
     protocol: str = PROTOCOL_DM
     service_uuid: str = SERVICE_UUID
     write_char_uuid: str = WRITE_CHAR_UUID
+    notify_char_uuid: str = NOTIFY_CHAR_UUID
     switch_definitions: list[SwitchDefinition] | None = None
     button_definitions: list[tuple] | None = None
     number_definitions: list[tuple] | None = None
@@ -477,6 +528,133 @@ SKS_NUMBER_DEFINITIONS = [
 
 
 # ============================================================================
+# HEGII PROTOCOL MODEL (0x2E00/0x2E10/0x2E11, best-effort across all models)
+# ============================================================================
+
+HEGII_TOILET_COMMANDS = {
+    # Actions / buttons
+    "refresh": ToiletCommand("refresh", "Refresh Status", -1, 0, "diagnostic"),
+    "stop": ToiletCommand("stop", "Stop All", HEGII_CMD_STOP, 1, "basic"),
+    "flush": ToiletCommand("flush", "Full Flush", HEGII_CMD_FLUSH, 1, "cleaning"),
+    "small_flush": ToiletCommand("small_flush", "Small Flush", HEGII_CMD_SMALL_FLUSH, 1, "cleaning"),
+    "cover": ToiletCommand("cover", "Open Cover", HEGII_CMD_COVER, 1, "cover"),
+    "ring": ToiletCommand("ring", "Toggle Ring", HEGII_CMD_RING, 1, "cover"),
+    "close_cover": ToiletCommand("close_cover", "Close Cover", HEGII_CMD_CLOSE_COVER, 1, "cover"),
+    "butt_wash": ToiletCommand("butt_wash", "Butt Wash", HEGII_CMD_BUTT_WASH, None, "wash"),
+    "women_wash": ToiletCommand("women_wash", "Women's Wash", HEGII_CMD_WOMEN_WASH, None, "wash"),
+    "comfort_wash": ToiletCommand("comfort_wash", "Comfort Wash", HEGII_CMD_COMFORT_WASH, None, "wash"),
+    "power_wash": ToiletCommand("power_wash", "Power Wash", HEGII_CMD_POWER_WASH, None, "wash"),
+    "moving_wash": ToiletCommand("moving_wash", "Moving Wash", HEGII_CMD_MOVE_CLEAN, 1, "wash"),
+    "blow_dry": ToiletCommand("blow_dry", "Blow Dry", HEGII_CMD_BLOW_DRY, None, "cleaning"),
+    "night_light": ToiletCommand("night_light", "Night Light Trigger", HEGII_CMD_NIGHT_LIGHT, 1, "basic"),
+    "foam": ToiletCommand("foam", "Foam Shield", HEGII_CMD_FOAM, 1, "basic"),
+    "nozzle_clean": ToiletCommand("nozzle_clean", "Nozzle Clean", HEGII_CMD_NOZZLE_CLEAN, 1, "cleaning"),
+    # Switches (real state backed by 0xA6 0x05 AutoSetBits)
+    "ambient_light_on": ToiletCommand("ambient_light_on", "Ambient Light On", HEGII_CMD_AMBIENT_LIGHT, 1, "basic"),
+    "ambient_light_off": ToiletCommand("ambient_light_off", "Ambient Light Off", HEGII_CMD_AMBIENT_LIGHT, 0, "basic"),
+    "energy_saving_on": ToiletCommand("energy_saving_on", "Energy Saving On", HEGII_CMD_ENERGY_SAVING, 1, "basic"),
+    "energy_saving_off": ToiletCommand("energy_saving_off", "Energy Saving Off", HEGII_CMD_ENERGY_SAVING, 0, "basic"),
+    "auto_night_light_on": ToiletCommand("auto_night_light_on", "Auto Night Light On", HEGII_CMD_AUTO_NIGHT_LIGHT, 1, "basic"),
+    "auto_night_light_off": ToiletCommand("auto_night_light_off", "Auto Night Light Off", HEGII_CMD_AUTO_NIGHT_LIGHT, 0, "basic"),
+    "auto_open_cover_on": ToiletCommand("auto_open_cover_on", "Auto Open Cover On", HEGII_CMD_AUTO_OPEN_COVER, 1, "advanced"),
+    "auto_open_cover_off": ToiletCommand("auto_open_cover_off", "Auto Open Cover Off", HEGII_CMD_AUTO_OPEN_COVER, 0, "advanced"),
+    "auto_flush_on": ToiletCommand("auto_flush_on", "Auto Flush On", HEGII_CMD_AUTO_FLUSH, 1, "advanced"),
+    "auto_flush_off": ToiletCommand("auto_flush_off", "Auto Flush Off", HEGII_CMD_AUTO_FLUSH, 0, "advanced"),
+    "smart_seat_temp_on": ToiletCommand("smart_seat_temp_on", "Smart Seat Temp On", HEGII_CMD_SMART_SEAT_TEMP, 1, "advanced"),
+    "smart_seat_temp_off": ToiletCommand("smart_seat_temp_off", "Smart Seat Temp Off", HEGII_CMD_SMART_SEAT_TEMP, 0, "advanced"),
+    "electrolyzed_water_on": ToiletCommand("electrolyzed_water_on", "Electrolyzed Water On", HEGII_CMD_ELECTROLYZED_WATER, 1, "advanced"),
+    "electrolyzed_water_off": ToiletCommand("electrolyzed_water_off", "Electrolyzed Water Off", HEGII_CMD_ELECTROLYZED_WATER, 0, "advanced"),
+    "auto_deodorizer_on": ToiletCommand("auto_deodorizer_on", "Auto Deodorizer On", HEGII_CMD_AUTO_DEODORIZER, 1, "advanced"),
+    "auto_deodorizer_off": ToiletCommand("auto_deodorizer_off", "Auto Deodorizer Off", HEGII_CMD_AUTO_DEODORIZER, 0, "advanced"),
+    # Silent mode is inverted relative to AutoSetBits bit 10 (Buzzer)
+    "silent_mode_on": ToiletCommand("silent_mode_on", "Silent Mode On", HEGII_CMD_BUZZER, 0, "advanced"),
+    "silent_mode_off": ToiletCommand("silent_mode_off", "Silent Mode Off", HEGII_CMD_BUZZER, 1, "advanced"),
+    "foot_sensor_on": ToiletCommand("foot_sensor_on", "Foot Sensor On", HEGII_CMD_FOOT_SENSOR, 1, "advanced"),
+    "foot_sensor_off": ToiletCommand("foot_sensor_off", "Foot Sensor Off", HEGII_CMD_FOOT_SENSOR, 0, "advanced"),
+    "moisturize_on": ToiletCommand("moisturize_on", "Moisturize On", HEGII_CMD_MOISTURIZE, 1, "advanced"),
+    "moisturize_off": ToiletCommand("moisturize_off", "Moisturize Off", HEGII_CMD_MOISTURIZE, 0, "advanced"),
+    "holiday_mode_on": ToiletCommand("holiday_mode_on", "Holiday Mode On", HEGII_CMD_HOLIDAY_MODE, 1, "advanced"),
+    "holiday_mode_off": ToiletCommand("holiday_mode_off", "Holiday Mode Off", HEGII_CMD_HOLIDAY_MODE, 0, "advanced"),
+    "close_cover_flush_on": ToiletCommand("close_cover_flush_on", "Close Lid Flush On", HEGII_CMD_CLOSE_COVER_FLUSH, 1, "advanced"),
+    "close_cover_flush_off": ToiletCommand("close_cover_flush_off", "Close Lid Flush Off", HEGII_CMD_CLOSE_COVER_FLUSH, 0, "advanced"),
+    "auto_foam_on": ToiletCommand("auto_foam_on", "Auto Foam On", HEGII_CMD_AUTO_FOAM, 1, "advanced"),
+    "auto_foam_off": ToiletCommand("auto_foam_off", "Auto Foam Off", HEGII_CMD_AUTO_FOAM, 0, "advanced"),
+    "empty_clean_tube_on": ToiletCommand("empty_clean_tube_on", "Anti-Scale Tube On", HEGII_CMD_EMPTY_CLEAN_TUBE, 1, "advanced"),
+    "empty_clean_tube_off": ToiletCommand("empty_clean_tube_off", "Anti-Scale Tube Off", HEGII_CMD_EMPTY_CLEAN_TUBE, 0, "advanced"),
+    "male_urine_flush_on": ToiletCommand("male_urine_flush_on", "Urine Flush On", HEGII_CMD_MALE_URINE_FLUSH, 1, "advanced"),
+    "male_urine_flush_off": ToiletCommand("male_urine_flush_off", "Urine Flush Off", HEGII_CMD_MALE_URINE_FLUSH, 0, "advanced"),
+}
+
+HEGII_BUTTON_DEFINITIONS = [
+    ("refresh", "Refresh Status", "refresh", "diagnostic"),
+    ("stop", "Stop All", "stop"),
+    ("flush", "Full Flush", "flush"),
+    ("small_flush", "Small Flush", "small_flush"),
+    ("cover", "Open Cover", "cover"),
+    ("ring", "Toggle Ring", "ring"),
+    ("close_cover", "Close Cover", "close_cover"),
+    ("butt_wash", "Butt Wash", "butt_wash"),
+    ("women_wash", "Women's Wash", "women_wash"),
+    ("comfort_wash", "Comfort Wash", "comfort_wash"),
+    ("power_wash", "Power Wash", "power_wash"),
+    ("moving_wash", "Moving Wash", "moving_wash"),
+    ("blow_dry", "Blow Dry", "blow_dry"),
+    ("night_light", "Night Light Trigger", "night_light"),
+    ("foam", "Foam Shield", "foam"),
+    ("nozzle_clean", "Nozzle Clean", "nozzle_clean", True),
+]
+
+HEGII_SWITCH_DEFINITIONS = [
+    SwitchDefinition("ambient_light", "Ambient Light", "ambient_light_on", "ambient_light_off", has_state=True, is_config=False),
+    SwitchDefinition("energy_saving", "Energy Saving", "energy_saving_on", "energy_saving_off", has_state=True, is_config=False),
+    SwitchDefinition("auto_night_light", "Auto Night Light", "auto_night_light_on", "auto_night_light_off", has_state=True, is_config=False),
+    SwitchDefinition("auto_open_cover", "Auto Open Cover", "auto_open_cover_on", "auto_open_cover_off", has_state=True, is_config=True),
+    SwitchDefinition("auto_flush", "Auto Flush", "auto_flush_on", "auto_flush_off", has_state=True, is_config=True),
+    SwitchDefinition("smart_seat_temp", "Smart Seat Temp", "smart_seat_temp_on", "smart_seat_temp_off", has_state=True, is_config=True),
+    SwitchDefinition("electrolyzed_water", "Electrolyzed Water", "electrolyzed_water_on", "electrolyzed_water_off", has_state=True, is_config=True),
+    SwitchDefinition("auto_deodorizer", "Auto Deodorizer", "auto_deodorizer_on", "auto_deodorizer_off", has_state=True, is_config=True),
+    SwitchDefinition("silent_mode", "Silent Mode", "silent_mode_on", "silent_mode_off", has_state=True, is_config=True),
+    SwitchDefinition("foot_sensor", "Foot Sensor", "foot_sensor_on", "foot_sensor_off", has_state=True, is_config=True),
+    SwitchDefinition("moisturize", "Moisturize", "moisturize_on", "moisturize_off", has_state=True, is_config=True),
+    SwitchDefinition("holiday_mode", "Holiday Mode", "holiday_mode_on", "holiday_mode_off", has_state=True, is_config=True),
+    SwitchDefinition("close_cover_flush", "Close Lid Flush", "close_cover_flush_on", "close_cover_flush_off", has_state=True, is_config=True),
+    SwitchDefinition("auto_foam", "Auto Foam", "auto_foam_on", "auto_foam_off", has_state=True, is_config=True),
+    SwitchDefinition("empty_clean_tube", "Anti-Scale Tube", "empty_clean_tube_on", "empty_clean_tube_off", has_state=True, is_config=True),
+    SwitchDefinition("male_urine_flush", "Urine Flush", "male_urine_flush_on", "male_urine_flush_off", has_state=True, is_config=True),
+]
+
+HEGII_NUMBER_DEFINITIONS = [
+    ("seat_temp", "Seat Temperature", HEGII_CMD_SEAT_TEMP, 0, 5, 1, "level"),
+    ("water_temp", "Water Temperature", HEGII_CMD_WATER_TEMP, 0, 5, 1, "level"),
+    ("wind_temp", "Wind Temperature", HEGII_CMD_WIND_TEMP, 0, 5, 1, "level"),
+    ("pressure", "Water Pressure", HEGII_CMD_WATER_PRESSURE, 1, 5, 1, "level"),
+    ("position", "Nozzle Position", HEGII_CMD_POSITION, 1, 5, 1, "level"),
+    ("radar_level", "Radar Level", HEGII_CMD_RADAR_LEVEL, 1, 5, 1, "level", True),
+]
+
+# Tuple: (id, name, state_key, device_class, unit, state_class, is_diagnostic, enabled_default)
+HEGII_SENSOR_DEFINITIONS = [
+    ("connection", "Connection Status", "connection", None, None, None, True, True),
+    ("seat_temp_actual", "Seat Temperature (Actual)", "seat_temp_actual", "temperature", "°C", "measurement", False, True),
+    ("in_water_temp", "Inlet Water Temperature", "in_water_temp", "temperature", "°C", "measurement", False, True),
+    ("out_water_temp", "Outlet Water Temperature", "out_water_temp", "temperature", "°C", "measurement", False, True),
+    ("dry_temp_actual", "Dryer Temperature", "dry_temp_actual", "temperature", "°C", "measurement", False, True),
+    ("env_temp", "Ambient Temperature", "env_temp", "temperature", "°C", "measurement", False, True),
+    ("power_on_days", "Power-On Days", "power_on_days", None, "d", "total_increasing", True, True),
+    ("flush_count", "Flush Count", "flush_count", None, None, "total_increasing", True, True),
+    ("error_code", "Error Code", "error_code", None, None, None, True, True),
+    ("detected_model", "Detected Model", "detected_model", None, None, None, True, True),
+    ("butt_wash_count", "Butt Wash Count", "butt_wash_count", None, None, "total_increasing", True, False),
+    ("women_wash_count", "Women's Wash Count", "women_wash_count", None, None, "total_increasing", True, False),
+    ("dry_count", "Dry Count", "dry_count", None, None, "total_increasing", True, False),
+    ("radar_distance", "Radar Distance", "radar_distance", None, None, "measurement", True, False),
+    ("cover_ring_state", "Cover/Ring State", "cover_ring_state", None, None, None, True, False),
+    ("seat_status_raw", "Seat Status (Raw)", "seat_status_raw", None, None, None, True, False),
+    ("flush_state_raw", "Flush State (Raw)", "flush_state_raw", None, None, None, True, False),
+]
+
+
+# ============================================================================
 # TOILET MODELS REGISTRY
 # ============================================================================
 
@@ -512,6 +690,33 @@ TOILET_MODELS: dict[str, ToiletModel] = {
         switch_definitions=SKS_SWITCH_DEFINITIONS,
         button_definitions=SKS_BUTTON_DEFINITIONS,
         number_definitions=SKS_NUMBER_DEFINITIONS,
+    ),
+    "hegii_toilet": ToiletModel(
+        id="hegii_toilet",
+        name="Hegii Smart Toilet",
+        description=(
+            "Hegii (恒洁) 0x2E00/0x2E10/0x2E11 protocol with real state feedback "
+            "(hardware-verified on H5_HCE890A01; best-effort for other models)"
+        ),
+        commands=HEGII_TOILET_COMMANDS,
+        features=[
+            "wash", "cover", "flush", "small_flush", "dry", "foam",
+            "night_light", "ambient_light", "auto_night_light", "auto_flush",
+            "auto_open_cover", "smart_seat_temp", "electrolyzed_water",
+            "auto_deodorizer", "silent_mode", "foot_sensor", "moisturize",
+            "holiday_mode", "close_cover_flush", "auto_foam",
+            "empty_clean_tube", "male_urine_flush", "energy_saving",
+            "notify_state", "on_demand_ble",
+        ],
+        manufacturer="Hegii",
+        protocol=PROTOCOL_HEGII,
+        service_uuid=HEGII_SERVICE_UUID,
+        write_char_uuid=HEGII_WRITE_UUID,
+        notify_char_uuid=HEGII_NOTIFY_UUID,
+        switch_definitions=HEGII_SWITCH_DEFINITIONS,
+        button_definitions=HEGII_BUTTON_DEFINITIONS,
+        number_definitions=HEGII_NUMBER_DEFINITIONS,
+        sensor_definitions=HEGII_SENSOR_DEFINITIONS,
     ),
 }
 
@@ -551,6 +756,16 @@ TEMP_FUNCTIONS = {
     "seat": DM_FUNC_SEAT_TEMP,
     "water": DM_FUNC_WATER_TEMP,
     "wind": DM_FUNC_WIND_TEMP,
+}
+HEGII_TEMP_FUNCTIONS = {
+    "seat": HEGII_CMD_SEAT_TEMP,
+    "water": HEGII_CMD_WATER_TEMP,
+    "wind": HEGII_CMD_WIND_TEMP,
+}
+SKS_TEMP_FUNCTIONS = {
+    "seat": 22,
+    "water": 19,
+    "wind": 23,
 }
 PRESSURE_FUNCTION = DM_FUNC_WATER_PRESSURE
 POSITION_FUNCTION = DM_FUNC_POSITION
@@ -642,6 +857,36 @@ ICONS = {
     "ring_force": "mdi:rotate-left",
     "post_leave_flush_time": "mdi:timer-outline",
     "auto_close_delay": "mdi:timer-lock-outline",
+    # Hegii-specific
+    "refresh": "mdi:refresh",
+    "close_cover": "mdi:toilet",
+    "comfort_wash": "mdi:shower-head",
+    "power_wash": "mdi:water-plus",
+    "nozzle_clean": "mdi:spray",
+    "auto_open_cover": "mdi:motion-sensor",
+    "smart_seat_temp": "mdi:thermometer-auto",
+    "electrolyzed_water": "mdi:water-check",
+    "silent_mode": "mdi:volume-off",
+    "holiday_mode": "mdi:beach",
+    "close_cover_flush": "mdi:toilet",
+    "empty_clean_tube": "mdi:pipe-wrench",
+    "male_urine_flush": "mdi:water-sync",
+    "seat_temp_actual": "mdi:thermometer",
+    "in_water_temp": "mdi:thermometer-water",
+    "out_water_temp": "mdi:thermometer-water",
+    "dry_temp_actual": "mdi:thermometer",
+    "env_temp": "mdi:home-thermometer",
+    "power_on_days": "mdi:calendar-clock",
+    "flush_count": "mdi:counter",
+    "butt_wash_count": "mdi:counter",
+    "women_wash_count": "mdi:counter",
+    "dry_count": "mdi:counter",
+    "error_code": "mdi:alert-circle-outline",
+    "detected_model": "mdi:identifier",
+    "radar_distance": "mdi:radar",
+    "cover_ring_state": "mdi:toilet",
+    "seat_status_raw": "mdi:seat",
+    "flush_state_raw": "mdi:water-pump",
 }
 
 
@@ -685,6 +930,11 @@ def get_model_button_definitions(model_id: str | None = None) -> list[tuple]:
 def get_model_number_definitions(model_id: str | None = None) -> list[tuple]:
     model = get_model(model_id)
     return model.number_definitions if model.number_definitions is not None else NUMBER_DEFINITIONS
+
+
+def get_model_sensor_definitions(model_id: str | None = None) -> list[tuple]:
+    model = get_model(model_id)
+    return model.sensor_definitions if model.sensor_definitions is not None else SENSOR_DEFINITIONS
 
 
 def command_exists(command_name: str, model_id: str | None = None) -> bool:

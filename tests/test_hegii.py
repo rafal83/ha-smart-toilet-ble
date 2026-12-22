@@ -1,0 +1,623 @@
+"""Unit tests for the clean-room Hegii BLE protocol module and repo consistency."""
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import pathlib
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+COMPONENT_DIR = REPO_ROOT / "custom_components" / "smart_toilet_ble"
+sys.path.insert(0, str(COMPONENT_DIR))
+
+import hegii  # noqa: E402
+
+
+class TestHegiiFrames(unittest.TestCase):
+    def test_build_query_frames_match_hardware_verified_vectors(self) -> None:
+        self.assertEqual(
+            hegii.build_hegii_frame(0xA6, 0x03, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 A6 03 91",
+        )
+        self.assertEqual(
+            hegii.build_hegii_frame(0xA6, 0x04, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 A6 04 92",
+        )
+        self.assertEqual(
+            hegii.build_hegii_frame(0xA6, 0x05, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 A6 05 93",
+        )
+        self.assertEqual(
+            hegii.build_hegii_frame(0xA6, 0x07, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 A6 07 95",
+        )
+        self.assertEqual(
+            hegii.build_hegii_frame(0xA6, 0x08, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 A6 08 96",
+        )
+        self.assertEqual(
+            hegii.build_hegii_frame(0xA6, 0x09, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 A6 09 97",
+        )
+
+    def test_build_control_frames(self) -> None:
+        self.assertEqual(
+            hegii.build_hegii_frame(hegii.HEGII_CMD_SEAT_TEMP, 0, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 16 00 FE",
+        )
+        self.assertEqual(
+            hegii.build_hegii_frame(hegii.HEGII_CMD_ENERGY_SAVING, 1, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 26 01 0F",
+        )
+        self.assertEqual(
+            hegii.build_hegii_frame(hegii.HEGII_CMD_AMBIENT_LIGHT, 0, msg_id=1).hex(" ").upper(),
+            "AA 01 20 01 01 00 0D 00 0C 02 2F 00 17",
+        )
+
+    def test_extra_payload_roundtrip_and_bounds(self) -> None:
+        extra = bytes([30, 45, 22, 2, 22, 12, 26])
+        raw = hegii.build_hegii_frame(0xA6, 0x0B, extra=extra, msg_id=0xFF)
+        self.assertEqual(len(raw), 20)
+        parsed = hegii.parse_hegii_frame(raw)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.msg_id, 0xFF)
+        self.assertEqual(parsed.body, extra)
+
+        with self.assertRaises(ValueError):
+            hegii.build_hegii_frame(256, 0)
+        with self.assertRaises(ValueError):
+            hegii.build_hegii_frame(0, -1)
+        with self.assertRaises(ValueError):
+            hegii.build_hegii_frame(0, 0, extra=b"\x00" * 243)
+
+    def test_parse_rejects_invalid_packets(self) -> None:
+        valid = bytearray(hegii.build_hegii_frame(0xA6, 0x07, direction=hegii.HEGII_DIR_RESPONSE))
+        self.assertIsNotNone(hegii.parse_hegii_frame(valid))
+        self.assertIsNone(hegii.parse_hegii_frame(b"\xAA\x01"))
+        bad_hdr = bytearray(valid)
+        bad_hdr[0] = 0x55
+        self.assertIsNone(hegii.parse_hegii_frame(bad_hdr))
+        bad_chk = bytearray(valid)
+        bad_chk[-1] ^= 0x01
+        self.assertIsNone(hegii.parse_hegii_frame(bad_chk))
+        bad_len = bytearray(valid)
+        bad_len[6] += 1
+        bad_len[-1] = sum(bad_len[:-1]) & 0xFF
+        self.assertIsNone(hegii.parse_hegii_frame(bad_len))
+        bad_plen = bytearray(valid)
+        bad_plen[9] += 1
+        bad_plen[-1] = sum(bad_plen[:-1]) & 0xFF
+        self.assertIsNone(hegii.parse_hegii_frame(bad_plen))
+
+
+class TestHegiiAdvertisement(unittest.TestCase):
+    def test_parse_valid_advertisement_with_fw_version(self) -> None:
+        mfg = {0xABCD: bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x1C, 0x08, 0x73])}
+        info = hegii.parse_hegii_advertisement("HG_111c08", mfg)
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.mac, "66:55:44:33:22:11")
+        self.assertEqual(info.main_type, 28)
+        self.assertEqual(info.sub_type, 8)
+        self.assertEqual(info.main_brd_ver, 115)
+        self.assertIsNotNone(info.model_info)
+        assert info.model_info is not None
+        self.assertEqual(info.model_info.display_name, "H5_HCE890A01")
+        self.assertTrue(info.model_info.verified)
+
+    def test_parse_subtype_high_bit_masked(self) -> None:
+        mfg = {0xABCD: bytes([1, 2, 3, 4, 5, 6, 55, 0x96])}  # 0x96 & 0x7F == 22 (DCQ611C)
+        info = hegii.parse_hegii_advertisement("HG_013716", mfg)
+        assert info is not None and info.model_info is not None
+        self.assertEqual(info.sub_type, 22)
+        self.assertEqual(info.model_info.name, "DCQ611C")
+
+    def test_parse_legacy_q5a_subtype_zero(self) -> None:
+        mfg = {0xABCD: bytes([1, 2, 3, 4, 5, 6, 12, 0])}
+        info = hegii.parse_hegii_advertisement("HG_010c00", mfg)
+        assert info is not None and info.model_info is not None
+        self.assertEqual(info.model_info.name, "Q5A_HE860A")
+
+    def test_reject_unrelated_device(self) -> None:
+        self.assertIsNone(hegii.parse_hegii_advertisement("RandomSensor", {0x004C: b"\x10\x02"}))
+        # Ensure prefix matching only (do not false-match CHG_* chargers)
+        self.assertIsNone(hegii.parse_hegii_advertisement("CHG_1234", None))
+        # Reject sub_raw == 0x80 (masked sub_type == 0) for non-Q5A main_type
+        self.assertIsNone(
+            hegii.parse_hegii_advertisement(
+                "OtherDevice", {0xABCD: bytes([1, 2, 3, 4, 5, 6, 28, 0x80])}
+            )
+        )
+        self.assertIsNone(
+            hegii.parse_hegii_advertisement(
+                "OtherDevice", {0xABCD: bytes([1, 2, 3, 4, 5, 6, 200, 1])}
+            )
+        )
+        self.assertIsNone(
+            hegii.parse_hegii_advertisement(
+                "OtherDevice", {0xABCD: bytes([1, 2, 3, 4, 5, 6, 99, 99])}
+            )
+        )
+
+
+class TestHegiiStateAndModels(unittest.TestCase):
+    def test_unknown_initial_state(self) -> None:
+        state = hegii.HegiiState()
+        self.assertIsNone(state.get_switch_state("ambient_light"))
+        self.assertIsNone(state.get_level("seat_temp"))
+        self.assertIsNone(state.get_error_hex())
+        self.assertIsNone(state.sw_version)
+        self.assertIsNone(state.model_label)
+
+    def test_model_catalog_and_fallback(self) -> None:
+        self.assertGreaterEqual(len(hegii.HEGII_MODELS), 190)
+        verified = [m for m in hegii.HEGII_MODELS.values() if m.verified]
+        self.assertEqual(len(verified), 1)
+        self.assertEqual((verified[0].main_type, verified[0].sub_type), (28, 8))
+        # No double series prefixes or non-ASCII vendor strings
+        self.assertEqual(hegii.resolve_hegii_model(12, 0).display_name, "Q5A_HE860A")
+        self.assertEqual(hegii.resolve_hegii_model(12, 2).display_name, "Q5P_HE860C")
+        self.assertEqual(hegii.resolve_hegii_model(28, 99).display_name, "HealthSmart")
+        self.assertEqual(hegii.resolve_hegii_model(28, 40).series, "H5")
+        self.assertEqual(hegii.resolve_hegii_model(55, 41).series, "I5")
+        for info in hegii.HEGII_MODELS.values():
+            self.assertTrue(all(ord(c) < 128 for c in info.name), f"Non-ASCII name: {info}")
+            self.assertTrue(all(ord(c) < 128 for c in info.series), f"Non-ASCII series: {info}")
+        unknown = hegii.resolve_hegii_model(250, 13)
+        self.assertEqual(unknown.display_name, "Hegii (250/13)")
+        self.assertFalse(unknown.verified)
+
+    def test_apply_version_levels_autoset_status_stats_errors(self) -> None:
+        state = hegii.HegiiState()
+
+        # 0xA6 0x07 version
+        ver = hegii.build_hegii_frame(
+            0xA6, 0x07, bytes([28, 8, 115, 108, 116, 0, 0, 0, 126]),
+            direction=hegii.HEGII_DIR_RESPONSE,
+        )
+        self.assertTrue(hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(ver)))
+        self.assertEqual(state.model_label, "H5_HCE890A01")
+        self.assertEqual(state.sw_version, "Main V115 / Recv V108 / BLE V126")
+
+        # 0xA6 0x04 levels
+        lvl = hegii.build_hegii_frame(
+            0xA6, 0x04, bytes([0, 4, 3, 1, 5, 1, 2, 3, 0]),
+            direction=hegii.HEGII_DIR_RESPONSE,
+        )
+        self.assertTrue(hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(lvl)))
+        self.assertEqual(state.get_level("water_temp"), 4)
+        self.assertEqual(state.get_level("wind_temp"), 3)
+        self.assertEqual(state.get_level("seat_temp"), 1)
+        self.assertEqual(state.get_level("pressure"), 5)
+        self.assertEqual(state.get_level("position"), 1)
+        self.assertEqual(state.get_level("radar_level"), 3)
+
+        # 0xA6 0x05 auto set bits (bit 8=energy_saving, bit 10=buzzer, bit 18=ambient_light)
+        mask_val = (1 << 18) | (1 << 10)  # ambient ON, buzzer ON => silent OFF, energy OFF
+        autoset = hegii.build_hegii_frame(
+            0xA6, 0x05, mask_val.to_bytes(4, "little"),
+            direction=hegii.HEGII_DIR_RESPONSE,
+        )
+        self.assertTrue(hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(autoset)))
+        self.assertTrue(state.get_switch_state("ambient_light"))
+        self.assertFalse(state.get_switch_state("energy_saving"))
+        self.assertFalse(state.get_switch_state("silent_mode"))
+
+        # Flip bit 10 off => silent mode ON; flip bit 8 on => energy_saving ON
+        mask_val2 = 1 << 8
+        autoset2 = hegii.build_hegii_frame(
+            0xA6, 0x05, mask_val2.to_bytes(4, "little"),
+            direction=hegii.HEGII_DIR_RESPONSE,
+        )
+        hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(autoset2))
+        self.assertFalse(state.get_switch_state("ambient_light"))
+        self.assertTrue(state.get_switch_state("energy_saving"))
+        self.assertTrue(state.get_switch_state("silent_mode"))
+
+        # 0xA6 0x03 status (17-byte V115 payload)
+        body_17 = bytes([1, 20, 21, 20, 33, 20, 0, 0, 0, 0x1D, 0x22, 0, 3, 0, 0, 0, 0])
+        st17 = hegii.build_hegii_frame(0xA6, 0x03, body_17, direction=hegii.HEGII_DIR_RESPONSE)
+        self.assertTrue(hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(st17)))
+        self.assertEqual(state.seat_temp_actual, 33)
+        self.assertEqual(state.in_water_temp, 20)
+        self.assertEqual(state.seat_status_raw, 0x1D)
+        self.assertIsNone(state.touch_hall_adc)
+
+        # 0xA6 0x03 status (extended 21-byte payload)
+        body_21 = body_17 + bytes([0x34, 0x12, 0x78, 0x56])
+        st21 = hegii.build_hegii_frame(0xA6, 0x03, body_21, direction=hegii.HEGII_DIR_RESPONSE)
+        hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(st21))
+        self.assertEqual(state.touch_hall_adc, 0x1234)
+        self.assertEqual(state.water_flow, 0x5678)
+
+        # 0xA6 0x08 synthetic stats
+        stats_body = b"".join(v.to_bytes(2, "little") for v in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100])
+        st_frame = hegii.build_hegii_frame(0xA6, 0x08, stats_body, direction=hegii.HEGII_DIR_RESPONSE)
+        self.assertTrue(hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(st_frame)))
+        self.assertEqual(state.power_on_days, 10)
+        self.assertEqual(state.flush_count, 70)
+        self.assertEqual(state.open_ring_count, 100)
+
+        # 0xA6 0x09 errors (none + active)
+        err_ok = hegii.build_hegii_frame(0xA6, 0x09, bytes([0, 0, 0]), direction=hegii.HEGII_DIR_RESPONSE)
+        hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(err_ok))
+        self.assertEqual(state.get_error_hex(), "none")
+        self.assertEqual(state.active_errors, [])
+
+        err_bad = hegii.build_hegii_frame(0xA6, 0x09, bytes([0x40, 0x00, 0x02]), direction=hegii.HEGII_DIR_RESPONSE)
+        hegii.apply_hegii_frame(state, hegii.parse_hegii_frame(err_bad))
+        self.assertEqual(state.get_error_hex(), "0x400002")
+        self.assertEqual(state.active_errors, ["seat_temp_sensor", "seat_over_temp"])
+        self.assertEqual(hegii.format_hegii_sensor_value(state, "error_code"), "0x400002")
+
+
+class TestRepoConsistency(unittest.TestCase):
+    def test_all_python_files_compile(self) -> None:
+        for path in COMPONENT_DIR.glob("*.py"):
+            compile(path.read_text(encoding="utf-8"), str(path), "exec")
+
+    def test_manifest_and_translations_in_sync(self) -> None:
+        manifest = json.loads((COMPONENT_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["domain"], "smart_toilet_ble")
+        self.assertIn({"service_uuid": hegii.HEGII_SERVICE_UUID}, manifest["bluetooth"])
+        self.assertIn({"local_name": "HG_*"}, manifest["bluetooth"])
+
+        strings = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))
+        en = json.loads((COMPONENT_DIR / "translations" / "en.json").read_text(encoding="utf-8"))
+        fr = json.loads((COMPONENT_DIR / "translations" / "fr.json").read_text(encoding="utf-8"))
+        zh = json.loads((COMPONENT_DIR / "translations" / "zh-Hans.json").read_text(encoding="utf-8"))
+        self.assertEqual(strings, en)
+
+        def check_keys(ref: dict, target: dict, lang: str, prefix: str = "") -> None:
+            for k, v in ref.items():
+                self.assertIn(k, target, f"Missing {prefix}{k} in {lang}")
+                if isinstance(v, dict):
+                    check_keys(v, target[k], lang, f"{prefix}{k}.")
+
+        check_keys(en, fr, "fr")
+        check_keys(en, zh, "zh-Hans")
+
+    def test_const_hegii_definitions_match_translations_and_safety(self) -> None:
+        const_src = (COMPONENT_DIR / "const.py").read_text(encoding="utf-8")
+        tree = ast.parse(const_src)
+        en = json.loads((COMPONENT_DIR / "translations" / "en.json").read_text(encoding="utf-8"))
+
+        # Factory reset 0x93 must never appear in HEGII_TOILET_COMMANDS
+        self.assertNotIn("0x93", const_src)
+        self.assertNotIn("147", const_src.split("HEGII_TOILET_COMMANDS")[1].split("TOILET_MODELS")[0])
+
+        # Verify silent_mode polarity matches HEGII_SWITCH_BITS
+        self.assertEqual(hegii.HEGII_SWITCH_BITS["silent_mode"], (10, True))
+
+        # Check all Hegii entity ids exist in translations
+        lists: dict[str, list[str]] = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in ("HEGII_BUTTON_DEFINITIONS", "HEGII_SWITCH_DEFINITIONS", "HEGII_NUMBER_DEFINITIONS", "HEGII_SENSOR_DEFINITIONS"):
+                    ids = []
+                    assert isinstance(node.value, ast.List)
+                    for elt in node.value.elts:
+                        if isinstance(elt, ast.Tuple) and isinstance(elt.elts[0], ast.Constant):
+                            ids.append(elt.elts[0].value)
+                        elif isinstance(elt, ast.Call) and elt.args and isinstance(elt.args[0], ast.Constant):
+                            ids.append(elt.args[0].value)
+                    lists[name] = ids
+
+        for k in lists["HEGII_BUTTON_DEFINITIONS"]:
+            self.assertIn(k, en["entity"]["button"], f"Missing button translation: {k}")
+        for k in lists["HEGII_SWITCH_DEFINITIONS"]:
+            self.assertIn(k, en["entity"]["switch"], f"Missing switch translation: {k}")
+            self.assertIn(k, hegii.HEGII_SWITCH_BITS, f"Missing HEGII_SWITCH_BITS entry: {k}")
+        self.assertEqual(set(lists["HEGII_SWITCH_DEFINITIONS"]), set(hegii.HEGII_SWITCH_BITS.keys()))
+        for k in lists["HEGII_NUMBER_DEFINITIONS"]:
+            self.assertIn(k, en["entity"]["number"], f"Missing number translation: {k}")
+        for k in lists["HEGII_SENSOR_DEFINITIONS"]:
+            self.assertIn(k, en["entity"]["sensor"], f"Missing sensor translation: {k}")
+
+
+def _load_component_with_stubs():
+    """Import smart_toilet_ble.__init__ using lightweight HA/BLE stubs."""
+    import importlib
+
+    fake_modules: dict[str, types.ModuleType] = {}
+
+    def ensure_mod(name: str) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        fake_modules[name] = mod
+        return mod
+
+    vol = ensure_mod("voluptuous")
+    vol.Optional = lambda key, **kw: key
+    vol.Required = lambda key, **kw: key
+    vol.Schema = lambda d: d
+    vol.All = lambda *a: a
+    vol.Coerce = lambda t: t
+    vol.Range = lambda **kw: kw
+
+    bleak = ensure_mod("bleak")
+    bleak.BleakClient = type("BleakClient", (), {})
+
+    brc = ensure_mod("bleak_retry_connector")
+    brc.BLEDevice = type("BLEDevice", (), {})
+    brc.establish_connection = None
+
+    ha = ensure_mod("homeassistant")
+    ha_ce = ensure_mod("homeassistant.config_entries")
+    ha_ce.ConfigEntry = type("ConfigEntry", (), {})
+    ha_core = ensure_mod("homeassistant.core")
+    ha_core.HomeAssistant = type("HomeAssistant", (), {})
+    ha_core.ServiceCall = type("ServiceCall", (), {})
+    ha_exc = ensure_mod("homeassistant.exceptions")
+    ha_exc.ServiceValidationError = type("ServiceValidationError", (Exception,), {})
+    ha_helpers = ensure_mod("homeassistant.helpers")
+    ha_cv = ensure_mod("homeassistant.helpers.config_validation")
+    ha_cv.config_entry_only_config_schema = lambda domain: {}
+    ha_cv.string = str
+
+    class FakeDevReg:
+        def __init__(self):
+            self.updates: list[tuple[str, dict]] = []
+            self.device = types.SimpleNamespace(id="dev-1")
+
+        def async_get_device(self, identifiers):
+            return self.device
+
+        def async_update_device(self, device_id, **kwargs):
+            self.updates.append((device_id, kwargs))
+
+    ha_dr = ensure_mod("homeassistant.helpers.device_registry")
+    ha_dr._reg = FakeDevReg()
+    ha_dr.async_get = lambda hass: ha_dr._reg
+    ha_typing = ensure_mod("homeassistant.helpers.typing")
+    ha_typing.ConfigType = dict
+    ha_comp = ensure_mod("homeassistant.components")
+    ha_bt = ensure_mod("homeassistant.components.bluetooth")
+    ha_bt.async_ble_device_from_address = lambda hass, addr, connectable=True: object()
+    ha_uc = ensure_mod("homeassistant.helpers.update_coordinator")
+
+    class FakeDataUpdateCoordinator:
+        def __init__(self, hass, logger, name=""):
+            self.hass = hass
+            self.logger = logger
+            self.name = name
+
+        def async_set_updated_data(self, data):
+            self.data = data
+
+    ha_uc.DataUpdateCoordinator = FakeDataUpdateCoordinator
+    ha.config_entries = ha_ce
+    ha.core = ha_core
+    ha.exceptions = ha_exc
+    ha.helpers = ha_helpers
+    ha.components = ha_comp
+
+    # Drop any cached package modules first so reload picks up stubs cleanly
+    saved_sys_path = list(sys.path)
+    sys.path.insert(0, str(REPO_ROOT))
+    saved_mods = {
+        k: sys.modules[k]
+        for k in list(sys.modules)
+        if k in fake_modules or k.startswith("custom_components")
+    }
+    try:
+        for k in list(saved_mods):
+            sys.modules.pop(k, None)
+        sys.modules.update(fake_modules)
+        pkg = importlib.import_module("custom_components.smart_toilet_ble")
+        return pkg, brc, ha_dr._reg
+    finally:
+        for k in list(sys.modules):
+            if k in fake_modules or k.startswith("custom_components"):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved_mods)
+        sys.path[:] = saved_sys_path
+
+
+class _FakeChar:
+    def __init__(self, uuid: str, props: list[str]):
+        self.uuid = uuid
+        self.properties = props
+
+
+class _FakeService:
+    def __init__(self, chars: list[_FakeChar]):
+        self.characteristics = chars
+
+
+class _FakeBleakClient:
+    def __init__(
+        self,
+        *,
+        fail_start_notify: bool = False,
+        block_start_notify: asyncio.Event | None = None,
+        push_ver_on_subscribe: bool = False,
+        disconnect_on_query: bool = False,
+        disconnected_callback=None,
+    ):
+        self.is_connected = True
+        self.disconnected = False
+        self.disconnect_count = 0
+        self.stopped_notify = False
+        self.written: list[bytes] = []
+        self.services = [
+            _FakeService([
+                _FakeChar(hegii.HEGII_NOTIFY_UUID, ["notify"]),
+                _FakeChar(hegii.HEGII_WRITE_UUID, ["write-without-response"]),
+            ])
+        ]
+        self._fail_start_notify = fail_start_notify
+        self._block_start_notify = block_start_notify
+        self._push_ver_on_subscribe = push_ver_on_subscribe
+        self._disconnect_on_query = disconnect_on_query
+        self._disconnected_callback = disconnected_callback
+        self._notify_cb = None
+
+    async def start_notify(self, uuid, cb):
+        if self._block_start_notify is not None:
+            self._block_start_notify.set()
+            await asyncio.sleep(10)
+        if self._fail_start_notify:
+            raise RuntimeError("GATT subscribe failed")
+        self._notify_cb = cb
+        if self._push_ver_on_subscribe:
+            ver = hegii.build_hegii_frame(
+                0xA6, 0x07, bytes([28, 8, 115, 108, 116, 0, 0, 0, 126]),
+                direction=hegii.HEGII_DIR_RESPONSE,
+            )
+            cb(uuid, bytearray(ver))
+
+    async def stop_notify(self, uuid):
+        self.stopped_notify = True
+
+    async def disconnect(self):
+        self.is_connected = False
+        self.disconnected = True
+        self.disconnect_count += 1
+
+    async def write_gatt_char(self, uuid, data, response=False):
+        raw = bytes(data)
+        self.written.append(raw)
+        if self._disconnect_on_query and self._disconnected_callback:
+            self.is_connected = False
+            self._disconnected_callback(self)
+            return
+        parsed = hegii.parse_hegii_frame(raw)
+        if parsed and parsed.cmd == 0xA6 and self._notify_cb:
+            if parsed.sub == 0x04:
+                body = bytes([0, 4, 3, 1, 5, 1, 2, 3, 0])
+            elif parsed.sub == 0x05:
+                body = (0x000D5635).to_bytes(4, "little")
+            elif parsed.sub == 0x07:
+                body = bytes([28, 8, 115, 108, 116, 0, 0, 0, 126])
+            else:
+                return
+            resp = hegii.build_hegii_frame(
+                0xA6, parsed.sub, body, direction=hegii.HEGII_DIR_RESPONSE
+            )
+            self._notify_cb(uuid, bytearray(resp))
+
+
+class TestHegiiCoordinator(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.pkg, self.brc, self.dev_reg = _load_component_with_stubs()
+        self.entry = types.SimpleNamespace(
+            entry_id="entry-1",
+            data={
+                "name": "Hegii",
+                "mac_address": "66:55:44:33:22:11",
+                "model": "hegii_toilet",
+                "poll_interval": 0,
+            },
+        )
+        self.hass = types.SimpleNamespace()
+
+    async def test_start_notify_failure_closes_client_and_clears_state(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        holder: list[_FakeBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _FakeBleakClient(fail_start_notify=True, disconnected_callback=disconnected_callback)
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            ok = await coord.async_refresh_hegii(subs=(0x04,))
+
+        self.assertFalse(ok)
+        self.assertFalse(coord.is_connected)
+        self.assertTrue(holder[0].disconnected)
+        self.assertEqual(coord.hegii_connection_status, "Disconnected")
+
+    async def test_auto_pushed_version_not_missed_and_updates_registry_once(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        holder: list[_FakeBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _FakeBleakClient(push_ver_on_subscribe=True, disconnected_callback=disconnected_callback)
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            ok = await coord.async_refresh_hegii(subs=(0x07, 0x04, 0x05))
+
+        self.assertTrue(ok)
+        self.assertFalse(coord.is_connected)
+        self.assertEqual(coord.hegii_connection_status, "Standby")
+        self.assertTrue(holder[0].disconnected)
+        self.assertTrue(holder[0].stopped_notify)
+        # 0x07 was auto-pushed during start_notify, so only 0x04 and 0x05 should be queried
+        queried_subs = [hegii.parse_hegii_frame(w).sub for w in holder[0].written]
+        self.assertEqual(queried_subs, [0x04, 0x05])
+        # Device registry updated with detected model & firmware version
+        self.assertEqual(len(self.dev_reg.updates), 1)
+        self.assertEqual(
+            self.dev_reg.updates[0][1],
+            {"model": "H5_HCE890A01", "sw_version": "Main V115 / Recv V108 / BLE V126"},
+        )
+        # Second refresh with same version must not re-update registry
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            await coord.async_refresh_hegii(subs=(0x07,))
+        self.assertEqual(len(self.dev_reg.updates), 1)
+
+    async def test_mid_session_disconnect_aborts_query_promptly(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            return _FakeBleakClient(disconnect_on_query=True, disconnected_callback=disconnected_callback)
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            t0 = asyncio.get_running_loop().time()
+            ok = await coord.async_refresh_hegii(subs=(0x04, 0x05))
+            elapsed = asyncio.get_running_loop().time() - t0
+
+        self.assertFalse(ok)
+        # Must abort promptly instead of waiting 2.5s per query (+0.6s version wait)
+        self.assertLess(elapsed, 1.5)
+        self.assertFalse(coord.is_connected)
+
+    async def test_cancel_during_start_notify_disconnects_cleanly_once(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        entered = asyncio.Event()
+        holder: list[_FakeBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _FakeBleakClient(block_start_notify=entered, disconnected_callback=disconnected_callback)
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            coord._hegii_init_task = asyncio.create_task(coord.async_refresh_hegii(subs=(0x07, 0x04)))
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            await coord.async_disconnect()
+
+        self.assertTrue(holder[0].disconnected)
+        self.assertEqual(holder[0].disconnect_count, 1)
+        self.assertFalse(coord.is_connected)
+        self.assertIsNone(coord._client)
+
+    async def test_partial_refresh_skips_version_wait(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            return _FakeBleakClient(disconnected_callback=disconnected_callback)
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            t0 = asyncio.get_running_loop().time()
+            ok = await coord.async_refresh_hegii(subs=(0x04,))
+            elapsed = asyncio.get_running_loop().time() - t0
+
+        self.assertTrue(ok)
+        # Should complete well below the 0.6s auto-push version wait
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(coord.hegii_state.get_level("seat_temp"), 1)
+        self.assertIsNone(coord.hegii_state.model_label)
+
+
+if __name__ == "__main__":
+    unittest.main()

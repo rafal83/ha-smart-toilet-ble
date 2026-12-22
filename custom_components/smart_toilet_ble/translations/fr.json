@@ -47,7 +47,8 @@
         "title": "Options du Smart Toilet",
         "data": {
           "name": "Nom de l'appareil",
-          "model": "Modèle de WC"
+          "model": "Modèle de WC",
+          "poll_interval": "Intervalle de mise à jour (secondes, 0 = désactivé, Hegii)"
         }
       }
     }
@@ -96,7 +97,12 @@
       "radar_plus": {"name": "Sensibilité radar +"},
       "radar_minus": {"name": "Sensibilité radar -"},
       "auto_close_plus": {"name": "Délai fermeture auto +"},
-      "auto_close_minus": {"name": "Délai fermeture auto -"}
+      "auto_close_minus": {"name": "Délai fermeture auto -"},
+      "refresh": {"name": "Actualiser l'état"},
+      "close_cover": {"name": "Fermer le couvercle"},
+      "comfort_wash": {"name": "Lavage confort"},
+      "power_wash": {"name": "Lavage intensif"},
+      "nozzle_clean": {"name": "Nettoyage de la buse"}
     },
     "switch": {
       "auto_flush": {"name": "Chasse automatique"},
@@ -128,7 +134,16 @@
       "lid_first_flush": {"name": "Couvercle d'abord puis chasse"},
       "auto_ceramic_sterilize": {"name": "Stérilisation céramique auto"},
       "auto_nozzle_sterilize": {"name": "Stérilisation buse auto"},
-      "auto_water_sterilize": {"name": "Stérilisation eau auto"}
+      "auto_water_sterilize": {"name": "Stérilisation eau auto"},
+      "ambient_light": {"name": "Lumière décorative"},
+      "auto_open_cover": {"name": "Ouverture auto du couvercle"},
+      "smart_seat_temp": {"name": "Température siège intelligente"},
+      "electrolyzed_water": {"name": "Eau électrolysée"},
+      "silent_mode": {"name": "Mode silencieux"},
+      "holiday_mode": {"name": "Mode vacances"},
+      "close_cover_flush": {"name": "Chasse à la fermeture"},
+      "empty_clean_tube": {"name": "Rinçage anti-tartre"},
+      "male_urine_flush": {"name": "Chasse urine"}
     },
     "number": {
       "seat_temp": {"name": "Température du siège"},
@@ -145,7 +160,23 @@
       "auto_close_delay": {"name": "Délai de fermeture automatique"}
     },
     "sensor": {
-      "connection": {"name": "État de connexion"}
+      "connection": {"name": "État de connexion"},
+      "seat_temp_actual": {"name": "Température réelle du siège"},
+      "in_water_temp": {"name": "Température eau entrée"},
+      "out_water_temp": {"name": "Température eau sortie"},
+      "dry_temp_actual": {"name": "Température du séchoir"},
+      "env_temp": {"name": "Température ambiante"},
+      "power_on_days": {"name": "Jours sous tension"},
+      "flush_count": {"name": "Nombre de chasses"},
+      "error_code": {"name": "Code erreur"},
+      "detected_model": {"name": "Modèle détecté"},
+      "butt_wash_count": {"name": "Nombre lavages postérieurs"},
+      "women_wash_count": {"name": "Nombre lavages féminins"},
+      "dry_count": {"name": "Nombre de séchages"},
+      "radar_distance": {"name": "Distance radar"},
+      "cover_ring_state": {"name": "État couvercle/lunette"},
+      "seat_status_raw": {"name": "Statut siège (brut)"},
+      "flush_state_raw": {"name": "Statut chasse (brut)"}
     },
     "select": {
       "light_mode": {
