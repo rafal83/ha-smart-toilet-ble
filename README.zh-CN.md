@@ -1,6 +1,6 @@
 # Smart Toilet BLE - Home Assistant 集成（含恒洁 Hegii 支持）
 
-[English / Français README](./README.md) · [恒洁 BLE 协议文档（中文）](./docs/HEGII_PROTOCOL.zh-CN.md) · [Hegii Protocol (EN)](./docs/HEGII_PROTOCOL.md)
+[Français README](./README.md) · [恒洁 BLE 协议文档（中文）](./docs/HEGII_PROTOCOL.zh-CN.md) · [Hegii Protocol (EN)](./docs/HEGII_PROTOCOL.md)
 
 通过本地蓝牙 BLE 将智能马桶接入 Home Assistant，无需云端，支持本机蓝牙适配器或 **ESPHome Bluetooth Proxy**。
 

@@ -347,6 +347,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         self._hegii_poll_task: asyncio.Task | None = None
         self._hegii_init_task: asyncio.Task | None = None
         self._hegii_reply_events: dict[int, asyncio.Event] = {}
+        self._hegii_abort_event: asyncio.Event | None = None
         self._hegii_session_aborted = False
         self._hegii_session_seq = 0
         self._hegii_active_session_id: int | None = None
@@ -414,6 +415,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             self._is_connected = False
             self._client = None
             self._write_char_uuid = None
+            if self._hegii_abort_event is not None:
+                self._hegii_abort_event.set()
             for ev in list(self._hegii_reply_events.values()):
                 ev.set()
             self.async_set_updated_data({})
@@ -436,6 +439,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         if self._shutting_down:
             coro.close()
             return False
+        caller = asyncio.current_task()
+        initial_cancelling = caller.cancelling() if caller is not None else 0
         task = asyncio.create_task(coro)
         if not task.done():
             self._active_tasks.add(task)
@@ -443,8 +448,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            caller = asyncio.current_task()
-            outer_cancelled = caller is not None and caller.cancelling() > 0
+            current_cancelling = caller.cancelling() if caller is not None else 0
+            outer_cancelled = current_cancelling > initial_cancelling
             if outer_cancelled:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -461,6 +466,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         if task is None or task.done():
             async def _do_close() -> bool:
                 ok = True
+                cleared = False
                 try:
                     if getattr(client, "is_connected", False):
                         await asyncio.wait_for(
@@ -472,22 +478,29 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                         "Timed out disconnecting BLE client after %.1fs",
                         COMMAND_TIMEOUT,
                     )
+                except asyncio.CancelledError:
+                    ok = False
+                    _LOGGER.warning("BLE client disconnect was cancelled")
                 except Exception as err:
                     ok = False
                     _LOGGER.warning("Failed to disconnect BLE client cleanly: %s", err)
-                if getattr(client, "is_connected", False):
-                    ok = False
-                if self._client is client:
-                    self._client = None
-                    self._is_connected = False
-                    self._write_char_uuid = None
-                    self._hegii_active_session_id = None
-                if ok:
-                    self._failed_clients.pop(key, None)
-                else:
-                    self._failed_clients[key] = client
-                    if self._protocol == PROTOCOL_HEGII:
-                        self._hegii_last_ok = False
+                finally:
+                    if getattr(client, "is_connected", False):
+                        ok = False
+                    if self._client is client:
+                        cleared = True
+                        self._client = None
+                        self._is_connected = False
+                        self._write_char_uuid = None
+                        self._hegii_active_session_id = None
+                    if ok:
+                        self._failed_clients.pop(key, None)
+                    else:
+                        self._failed_clients[key] = client
+                        if self._protocol == PROTOCOL_HEGII:
+                            self._hegii_last_ok = False
+                    if cleared or not ok:
+                        self.async_set_updated_data({})
                 return ok
 
             task = asyncio.create_task(_do_close())
@@ -527,17 +540,30 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     all_ok = False
         return all_ok
 
-    async def _drain_and_retry_clients(self, skip_id: int | None = None) -> bool:
-        """Drain pending close tasks and retry any previously failed live clients."""
-        ok = await self._drain_close_tasks()
+    async def _drain_and_retry_clients(
+        self, skip_ids: set[int] | None = None
+    ) -> bool:
+        """Drain pending close tasks and retry any previously failed live clients.
+
+        Returns True when the final cleanup state has no pending or failed live
+        clients (excluding IDs listed in ``skip_ids``).
+        """
+        initial_ok = await self._drain_close_tasks()
+        if not initial_ok:
+            _LOGGER.debug(
+                "Initial BLE disconnect drain reported failure; retrying failed clients"
+            )
+        retry_ok = True
         for key, failed_client in list(self._failed_clients.items()):
-            if skip_id is not None and key == skip_id:
+            if skip_ids and key in skip_ids:
                 continue
             if not await self._disconnect_client_shielded(failed_client):
-                ok = False
-        if not await self._drain_close_tasks():
-            ok = False
-        return ok
+                retry_ok = False
+        final_drain_ok = await self._drain_close_tasks()
+        remaining = [
+            k for k in self._failed_clients if not skip_ids or k not in skip_ids
+        ]
+        return retry_ok and final_drain_ok and not remaining
 
     async def async_connect(self) -> None:
         """Connect via bleak-retry-connector with disconnect callback."""
@@ -549,11 +575,28 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             if self._is_connected and self._client and self._client.is_connected:
                 return
 
-            # Clean up any stale client
+            # Clean up any stale client and drain/retry failed clients before connecting
+            stale_ok = True
+            stale_id: int | None = None
             if self._client:
                 stale = self._client
+                stale_id = id(stale)
                 self._client = None
-                await self._disconnect_client_shielded(stale)
+                stale_ok = await self._disconnect_client_shielded(stale)
+
+            drain_ok = await self._drain_and_retry_clients(
+                skip_ids={stale_id} if stale_id is not None else None
+            )
+            if self._shutting_down:
+                return
+            if not stale_ok or not drain_ok:
+                _LOGGER.warning(
+                    "Delaying BLE connect for %s: previous BLE client still connected",
+                    self._mac_address,
+                )
+                self._is_connected = False
+                self._schedule_reconnect()
+                return
 
             self._ble_device = async_ble_device_from_address(
                 self.hass, self._mac_address, connectable=True
@@ -679,12 +722,15 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             self._hegii_active_session_id = None
             self._ble_device = None
 
-            skip_id: int | None = None
+            already_failed_ids = set(self._failed_clients.keys())
+            attempted_ids: set[int] = set()
             if client:
-                skip_id = id(client)
-                await self._disconnect_client_shielded(client)
+                key = id(client)
+                ok = await self._disconnect_client_shielded(client)
+                if ok or key in already_failed_ids:
+                    attempted_ids.add(key)
                 _LOGGER.info("Disconnected from Smart Toilet")
-            await self._drain_and_retry_clients(skip_id=skip_id)
+            await self._drain_and_retry_clients(skip_ids=attempted_ids)
 
         self.async_set_updated_data({})
 
@@ -825,6 +871,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         self._hegii_session_aborted = False
         self._hegii_session_seq += 1
         session_id = self._hegii_session_seq
+        abort_ev = asyncio.Event()
+        self._hegii_abort_event = abort_ev
         client = await establish_connection(
             BleakClient,
             ble_device,
@@ -849,7 +897,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             # Bind session id BEFORE start_notify so an immediate auto-pushed
             # 0xA6 0x07 frame is accepted while stale callbacks remain rejected.
             self._hegii_active_session_id = session_id
-            if not client.is_connected:
+            if not client.is_connected or self._hegii_session_aborted:
                 self._hegii_active_session_id = None
                 await self._disconnect_client_shielded(client)
                 return None
@@ -857,7 +905,44 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 def _on_notify(ch: Any, data: bytearray) -> None:
                     self._handle_hegii_notify(session_id, ch, data)
 
-                await client.start_notify(notify_uuid, _on_notify)
+                notify_task = asyncio.create_task(
+                    client.start_notify(notify_uuid, _on_notify)
+                )
+                abort_task = asyncio.create_task(abort_ev.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {notify_task, abort_task},
+                        timeout=COMMAND_TIMEOUT,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for pending_task in pending:
+                        pending_task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if notify_task in done:
+                        notify_task.result()
+                    else:
+                        if abort_ev.is_set():
+                            _LOGGER.debug(
+                                "Hegii start_notify aborted by disconnect for session %s",
+                                session_id,
+                            )
+                        else:
+                            _LOGGER.warning(
+                                "Timed out subscribing to Hegii notify after %.1fs",
+                                COMMAND_TIMEOUT,
+                            )
+                        if self._hegii_active_session_id == session_id:
+                            self._hegii_active_session_id = None
+                        await self._disconnect_client_shielded(client)
+                        return None
+                finally:
+                    for sub_task in (notify_task, abort_task):
+                        if not sub_task.done():
+                            sub_task.cancel()
+                    leftover = [t for t in (notify_task, abort_task) if not t.done()]
+                    if leftover:
+                        await asyncio.gather(*leftover, return_exceptions=True)
 
             if self._shutting_down or self._hegii_session_aborted or not client.is_connected:
                 if self._hegii_active_session_id == session_id:
@@ -869,6 +954,9 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 self._hegii_active_session_id = None
             await self._disconnect_client_shielded(client)
             raise
+        finally:
+            if self._hegii_abort_event is abort_ev:
+                self._hegii_abort_event = None
 
         self._client = client
         self._is_connected = True
@@ -1032,6 +1120,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             session = None
             confirmed = False
             level_write_pending: str | None = None
+            switch_bit_pending: int | None = None
             try:
                 session = await self._hegii_open_session()
                 if session is None:
@@ -1086,6 +1175,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                         frame = build_hegii_frame(function, val, msg_id=self._next_hegii_msg_id())
                         if function in HEGII_LEVEL_CMD_TO_KEY:
                             level_write_pending = HEGII_LEVEL_CMD_TO_KEY[function]
+                        elif function in HEGII_SWITCH_CMD_BITS:
+                            switch_bit_pending = HEGII_SWITCH_CMD_BITS[function]
                         await asyncio.wait_for(
                             client.write_gatt_char(write_uuid, frame, response=use_resp),
                             timeout=COMMAND_TIMEOUT,
@@ -1104,6 +1195,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                                 queried = await self._hegii_query_sub(
                                     client, write_uuid, use_resp, HEGII_SUB_AUTO_SET
                                 )
+                                if queried:
+                                    switch_bit_pending = None
                                 bit_idx = HEGII_SWITCH_CMD_BITS[function]
                                 mask = self._hegii_state.auto_set_mask
                                 actual = ((mask >> bit_idx) & 1) if mask is not None else None
@@ -1149,6 +1242,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             finally:
                 if level_write_pending is not None:
                     self._hegii_state.levels.pop(level_write_pending, None)
+                if switch_bit_pending is not None:
+                    self._hegii_state.invalid_switch_bits.add(switch_bit_pending)
                 close_ok = True
                 if session is not None:
                     close_ok = await self._hegii_close_session(session[0], session[3])

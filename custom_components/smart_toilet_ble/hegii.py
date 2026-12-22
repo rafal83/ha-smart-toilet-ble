@@ -125,6 +125,16 @@ HEGII_LEVEL_CMD_TO_KEY: dict[int, str] = {
     HEGII_CMD_RADAR_LEVEL: "radar_level",
 }
 
+HEGII_LEVEL_BOUNDS: dict[str, tuple[int, int]] = {
+    "water_temp": (0, 5),
+    "wind_temp": (0, 5),
+    "seat_temp": (0, 5),
+    "pressure": (1, 5),
+    "position": (1, 5),
+    "flush_pwr": (1, 5),
+    "radar_level": (1, 5),
+}
+
 # Commands that modify AutoSetBits (poll 0xA6 0x05 afterwards to confirm)
 # Mapping: command opcode -> AutoSetBits bit index
 HEGII_SWITCH_CMD_BITS: dict[int, int] = {
@@ -548,6 +558,7 @@ class HegiiState:
 
     # 0xA6 0x05 auto settings bitmask (uint32 LE)
     auto_set_mask: int | None = None
+    invalid_switch_bits: set[int] = field(default_factory=set)
 
     # 0xA6 0x06 trigger bitmask (uint32 LE)
     trig_mask: int | None = None
@@ -606,17 +617,23 @@ class HegiiState:
 
     def get_switch_state(self, switch_id: str) -> bool | None:
         """Return real boolean state for a switch id, or None if not yet polled."""
-        if self.auto_set_mask is None:
-            return None
         spec = HEGII_SWITCH_BITS.get(switch_id)
         if spec is None:
             return None
         bit_idx, inverted = spec
+        if bit_idx in self.invalid_switch_bits or self.auto_set_mask is None:
+            return None
         raw = bool(self.auto_set_mask & (1 << bit_idx))
         return (not raw) if inverted else raw
 
     def get_level(self, key: str) -> int | None:
-        return self.levels.get(key)
+        val = self.levels.get(key)
+        if val is None or isinstance(val, bool) or not isinstance(val, int):
+            return None
+        bounds = HEGII_LEVEL_BOUNDS.get(key)
+        if bounds is not None and not (bounds[0] <= val <= bounds[1]):
+            return None
+        return val
 
     def get_error_hex(self) -> str | None:
         if self.errors is None:
@@ -660,13 +677,21 @@ def apply_hegii_frame(state: HegiiState, frame: HegiiFrame) -> bool:
 
     if sub == HEGII_SUB_LEVEL and len(body) >= 8:
         state.current_setting = body[0]
-        state.levels["water_temp"] = body[1]
-        state.levels["wind_temp"] = body[2]
-        state.levels["seat_temp"] = body[3]
-        state.levels["pressure"] = body[4]
-        state.levels["position"] = body[5]
-        state.levels["flush_pwr"] = body[6]
-        state.levels["radar_level"] = body[7]
+        raw_levels = {
+            "water_temp": body[1],
+            "wind_temp": body[2],
+            "seat_temp": body[3],
+            "pressure": body[4],
+            "position": body[5],
+            "flush_pwr": body[6],
+            "radar_level": body[7],
+        }
+        for key, value in raw_levels.items():
+            min_val, max_val = HEGII_LEVEL_BOUNDS[key]
+            if min_val <= value <= max_val:
+                state.levels[key] = value
+            else:
+                state.levels.pop(key, None)
         if len(body) >= 10:
             state.close_cover_flush_time = body[9]
         return True
@@ -675,6 +700,7 @@ def apply_hegii_frame(state: HegiiState, frame: HegiiFrame) -> bool:
         state.auto_set_mask = (
             body[0] | (body[1] << 8) | (body[2] << 16) | (body[3] << 24)
         )
+        state.invalid_switch_bits.clear()
         return True
 
     if sub == HEGII_SUB_TRIG and len(body) >= 4:

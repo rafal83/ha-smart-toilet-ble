@@ -444,6 +444,7 @@ class _FakeBleakClient:
         block_disconnect: asyncio.Event | None = None,
         hang_disconnect: bool = False,
         fail_disconnect_times: int = 0,
+        cancel_disconnect_once: bool = False,
         block_write: asyncio.Event | None = None,
         fail_write: bool = False,
         include_notify: bool = True,
@@ -474,6 +475,7 @@ class _FakeBleakClient:
         self._block_disconnect = block_disconnect
         self._hang_disconnect = hang_disconnect
         self._fail_disconnect_times = fail_disconnect_times
+        self._cancel_disconnect_once = cancel_disconnect_once
         self._block_write = block_write
         self._fail_write = fail_write
         self._push_ver_on_subscribe = push_ver_on_subscribe
@@ -522,6 +524,11 @@ class _FakeBleakClient:
         if self._fail_disconnect_times > 0:
             self._fail_disconnect_times -= 1
             raise RuntimeError("simulated disconnect failure")
+        if self._cancel_disconnect_once:
+            self._cancel_disconnect_once = False
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            fut.cancel()
+            await fut
         self.is_connected = False
         self.disconnected = True
         self.disconnect_count += 1
@@ -1373,6 +1380,270 @@ class TestHegiiCoordinator(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("seat_temp", coord.hegii_state.levels)
         self.assertTrue(holder[0].disconnected)
+
+    async def test_r4_m1_blocked_start_notify_aborts_on_disconnect_and_timeout(self) -> None:
+        # Case 1: Active disconnect callback unblocks start_notify so queued Stop executes
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        entered = asyncio.Event()
+        holder: list[_FakeBleakClient] = []
+        cbs: list[Any] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            cbs.append(disconnected_callback)
+            if len(holder) == 0:
+                c = _FakeBleakClient(block_start_notify=entered, disconnected_callback=disconnected_callback)
+            else:
+                c = _FakeBleakClient(disconnected_callback=disconnected_callback)
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            ref = asyncio.create_task(coord.async_refresh_hegii(subs=(0x04,)))
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            stop = asyncio.create_task(coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1))
+            await asyncio.sleep(0)
+            cbs[0](holder[0])
+            ref_ok, stop_ok = await asyncio.wait_for(asyncio.gather(ref, stop), timeout=1.0)
+
+        self.assertFalse(ref_ok)
+        self.assertTrue(stop_ok)
+        self.assertTrue(holder[0].disconnected)
+        self.assertEqual(hegii.parse_hegii_frame(holder[1].written[0]).cmd, hegii.HEGII_CMD_STOP)
+
+        # Case 2: No disconnect callback -> start_notify times out and releases lock
+        coord2 = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        holder2: list[_FakeBleakClient] = []
+
+        async def fake_est_timeout(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _FakeBleakClient(block_start_notify=asyncio.Event(), disconnected_callback=disconnected_callback)
+            holder2.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_est_timeout), patch.object(
+            self.pkg, "COMMAND_TIMEOUT", 0.05
+        ):
+            ok = await asyncio.wait_for(coord2.async_refresh_hegii(subs=(0x04,)), timeout=1.0)
+
+        self.assertFalse(ok)
+        self.assertTrue(holder2[0].disconnected)
+        self.assertFalse(coord2._command_lock.locked())
+
+    async def test_r4_m2_backend_cancelled_disconnect_retains_client_for_retry(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        holder: list[_FakeBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _FakeBleakClient(
+                cancel_disconnect_once=(len(holder) == 0),
+                disconnected_callback=disconnected_callback,
+            )
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            ok1 = await coord.async_refresh_hegii(subs=(0x04,))
+            self.assertFalse(ok1)
+            self.assertEqual(coord.hegii_connection_status, "Disconnected")
+            self.assertIsNone(coord._client)
+            self.assertIn(id(holder[0]), coord._failed_clients)
+            # Second refresh retries client 0 (which succeeds), then opens client 1
+            ok2 = await coord.async_refresh_hegii(subs=(0x04,))
+            self.assertTrue(ok2)
+
+        self.assertFalse(holder[0].is_connected)
+        self.assertEqual(holder[0].disconnect_attempts, 2)
+        self.assertFalse(holder[1].is_connected)
+        self.assertFalse(coord._failed_clients)
+
+    async def test_r4_m3_successful_retry_allows_queued_stop(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        in_disc = asyncio.Event()
+        holder: list[_FakeBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            if len(holder) == 0:
+                c = _FakeBleakClient(
+                    block_disconnect=in_disc,
+                    fail_disconnect_times=1,
+                    disconnected_callback=disconnected_callback,
+                )
+            else:
+                c = _FakeBleakClient(disconnected_callback=disconnected_callback)
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            ref = asyncio.create_task(coord.async_refresh_hegii(subs=(0x04,)))
+            await asyncio.wait_for(in_disc.wait(), timeout=1.0)
+            ref.cancel()
+            await asyncio.gather(ref, return_exceptions=True)
+            # Retry of client 0 fails once inside pending close, succeeds on retry, then Stop runs
+            stop_ok = await asyncio.wait_for(
+                coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1), timeout=1.0
+            )
+
+        self.assertTrue(stop_ok)
+        self.assertFalse(holder[0].is_connected)
+        self.assertEqual(holder[0].disconnect_attempts, 2)
+        self.assertEqual(len(holder), 2)
+        self.assertEqual(hegii.parse_hegii_frame(holder[1].written[0]).cmd, hegii.HEGII_CMD_STOP)
+
+    async def test_r4_m4_dm_sks_blocks_overlap_and_retries_shutdown_disconnect(self) -> None:
+        for model_id in ("dm_smart_toilet", "sks_toilet"):
+            entry = types.SimpleNamespace(
+                entry_id=f"{model_id}-r4",
+                data={"name": model_id, "mac_address": "AA:BB:CC:DD:EE:44", "model": model_id},
+            )
+            hass = types.SimpleNamespace(loop=asyncio.get_running_loop())
+            coord = self.pkg.SmartToiletCoordinator(hass, entry)
+            old_client = _FakeBleakClient(
+                fail_write=True,
+                fail_disconnect_times=2,
+                disconnected_callback=coord._handle_disconnect,
+            )
+            coord._client = old_client
+            coord._is_connected = True
+            coord._write_char_uuid = hegii.HEGII_WRITE_UUID
+            new_clients: list[_FakeBleakClient] = []
+
+            async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+                c = _FakeBleakClient(disconnected_callback=disconnected_callback)
+                new_clients.append(c)
+                return c
+
+            with patch.object(self.pkg, "establish_connection", fake_establish), patch.object(
+                coord, "_schedule_reconnect"
+            ):
+                self.assertFalse(await coord.send_raw_command(b"\xAA\x08\x02\x07\x00\x00\x00\xBB"))
+                self.assertTrue(old_client.is_connected)
+                # Second command must NOT establish a new client while old_client still fails disconnect
+                self.assertFalse(await coord.send_raw_command(b"\xAA\x08\x02\x07\x00\x00\x00\xBB"))
+                self.assertEqual(new_clients, [])
+
+            # Next shutdown retries old_client (3rd attempt succeeds)
+            await asyncio.wait_for(coord.async_disconnect(), timeout=1.0)
+            self.assertFalse(old_client.is_connected)
+            self.assertEqual(old_client.disconnect_attempts, 3)
+
+        # First-time shutdown failure on current client must be retried once
+        dm_entry = types.SimpleNamespace(
+            entry_id="dm-r4-shutdown",
+            data={"name": "DM", "mac_address": "AA:BB:CC:DD:EE:55", "model": "dm_smart_toilet"},
+        )
+        coord2 = self.pkg.SmartToiletCoordinator(self.hass, dm_entry)
+        flaky = _FakeBleakClient(fail_disconnect_times=1, disconnected_callback=coord2._handle_disconnect)
+        coord2._client = flaky
+        coord2._is_connected = True
+        await asyncio.wait_for(coord2.async_disconnect(), timeout=1.0)
+        self.assertFalse(flaky.is_connected)
+        self.assertEqual(flaky.disconnect_attempts, 2)
+
+    async def test_r4_m1_minor_cancel_during_stop_notify_publishes_state_update(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        in_stop = asyncio.Event()
+        published: list[str] = []
+        orig_update = coord.async_set_updated_data
+
+        def spy_update(data):
+            published.append(coord.hegii_connection_status)
+            return orig_update(data)
+
+        coord.async_set_updated_data = spy_update
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            return _FakeBleakClient(block_stop_notify=in_stop, disconnected_callback=disconnected_callback)
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            task = asyncio.create_task(coord.async_refresh_hegii(subs=(0x04,)))
+            await asyncio.wait_for(in_stop.wait(), timeout=1.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertTrue(published)
+        self.assertNotEqual(published[-1], "Connected")
+
+    async def test_r4_m2_minor_unconfirmed_switch_invalidates_only_that_bit(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        coord.hegii_state.auto_set_mask = 0x00000000  # all OFF (except silent_mode inverted)
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            return _FakeBleakClient(
+                disconnect_on_first_query=True,
+                disconnected_callback=disconnected_callback,
+            )
+
+        with patch.object(self.pkg, "establish_connection", fake_establish), patch.object(
+            self.pkg, "HEGII_POST_WRITE_DELAY", 0.01
+        ):
+            ok = await coord.send_toilet_command(hegii.HEGII_CMD_ENERGY_SAVING, 1)
+
+        self.assertFalse(ok)
+        self.assertIsNone(coord.hegii_state.get_switch_state("energy_saving"))
+        # Unrelated switch sharing auto_set_mask remains readable until next 0xA6 0x05 poll
+        self.assertFalse(coord.hegii_state.get_switch_state("ambient_light"))
+
+        # Subsequent valid 0xA6 0x05 clears invalidation
+        frame = hegii.parse_hegii_frame(
+            hegii.build_hegii_frame(
+                0xA6, 0x05, (1 << 8).to_bytes(4, "little"), direction=hegii.HEGII_DIR_RESPONSE
+            )
+        )
+        hegii.apply_hegii_frame(coord.hegii_state, frame)
+        self.assertTrue(coord.hegii_state.get_switch_state("energy_saving"))
+
+    async def test_r4_m3_minor_invalid_levels_filtered_from_state(self) -> None:
+        state = hegii.HegiiState()
+        state.levels["pressure"] = 3
+        state.levels["wind_temp"] = 2
+        bad = hegii.parse_hegii_frame(
+            hegii.build_hegii_frame(
+                0xA6, 0x04, bytes([0, 4, 0xFF, 1, 0xFF, 1, 2, 3, 0]),
+                direction=hegii.HEGII_DIR_RESPONSE,
+            )
+        )
+        self.assertTrue(hegii.apply_hegii_frame(state, bad))
+        self.assertIsNone(state.get_level("pressure"))
+        self.assertIsNone(state.get_level("wind_temp"))
+        self.assertEqual(state.get_level("water_temp"), 4)
+        self.assertEqual(state.get_level("seat_temp"), 1)
+        # Direct injection of out-of-range value is also hidden by get_level
+        state.levels["pressure"] = 255
+        self.assertIsNone(state.get_level("pressure"))
+
+    async def test_r4_m4_minor_historical_caller_cancel_not_treated_as_new_cancel(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        entered = asyncio.Event()
+        caller_cancelled = False
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            entered.set()
+            await asyncio.sleep(10)
+
+        async def caller_with_stale_cancel_count():
+            nonlocal caller_cancelled
+            # Simulate a caller that caught CancelledError earlier without calling uncancel()
+            current = asyncio.current_task()
+            assert current is not None
+            current.cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+            try:
+                return await coord.send_toilet_command(hegii.HEGII_CMD_FLUSH, 1)
+            except asyncio.CancelledError:
+                caller_cancelled = True
+                raise
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            caller = asyncio.create_task(caller_with_stale_cancel_count())
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            await asyncio.wait_for(coord.async_disconnect(), timeout=1.0)
+            res = await asyncio.wait_for(caller, timeout=1.0)
+
+        self.assertFalse(caller_cancelled)
+        self.assertFalse(res)
 
 
 if __name__ == "__main__":
