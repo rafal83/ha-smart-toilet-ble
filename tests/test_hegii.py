@@ -1930,6 +1930,62 @@ class TestHegiiCoordinator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(holder[0].disconnected)
         self.assertTrue(poll_task.done())
 
+    async def test_r6_m2_dm_sks_write_error_listener_boom_still_disconnects(self) -> None:
+        for model_id in ("dm_smart_toilet", "sks_toilet"):
+            entry = types.SimpleNamespace(
+                entry_id=f"{model_id}-r6-m2",
+                data={"name": model_id, "mac_address": "AA:BB:CC:DD:EE:99", "model": model_id},
+            )
+            coord = self.pkg.SmartToiletCoordinator(self.hass, entry)
+            orig_update = coord.async_set_updated_data
+            raised = {"done": False}
+
+            def flaky_update(data):
+                if not raised["done"]:
+                    raised["done"] = True
+                    raise RuntimeError("listener boom")
+                return orig_update(data)
+
+            coord.async_set_updated_data = flaky_update
+            fake = _FakeBleakClient(fail_write=True, disconnected_callback=coord._handle_disconnect)
+            coord._client = fake
+            coord._is_connected = True
+            coord._write_char_uuid = hegii.HEGII_WRITE_UUID
+
+            with patch.object(coord, "_schedule_reconnect"):
+                self.assertFalse(await coord.send_raw_command(b"\xAA\x08\x02\x07\x00\x00\x00\xBB"))
+
+            self.assertTrue(fake.disconnected)
+            self.assertFalse(coord.is_connected)
+
+    async def test_r6_m3_cancelled_dm_temp_does_not_leak_into_next_command(self) -> None:
+        dm_entry = types.SimpleNamespace(
+            entry_id="dm-r6-m3",
+            data={"name": "DM", "mac_address": "AA:BB:CC:DD:EE:AA", "model": "dm_smart_toilet"},
+        )
+        coord = self.pkg.SmartToiletCoordinator(self.hass, dm_entry)
+        fake = _FakeBleakClient(disconnected_callback=coord._handle_disconnect)
+        coord._client = fake
+        coord._is_connected = True
+        coord._write_char_uuid = hegii.HEGII_WRITE_UUID
+
+        async def cancelled_seat_temp():
+            asyncio.current_task().cancel()
+            return await coord.send_toilet_command(self.pkg.DM_FUNC_SEAT_TEMP, 3)
+
+        task = asyncio.create_task(cancelled_seat_temp())
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1.0)
+
+        self.assertEqual(coord._dm_seat_temp, 0)
+        self.assertEqual(coord._last_values["seat_temp"], 0)
+        self.assertEqual(fake.written, [])
+
+        # Subsequent flush must carry original seat_temp=0, not cancelled 3
+        self.assertTrue(await coord.send_toilet_command(0x07))
+        self.assertEqual(len(fake.written), 1)
+        self.assertEqual(fake.written[0][6], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

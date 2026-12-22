@@ -667,7 +667,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     self._model.name, self._mac_address,
                     self._model_id, self._protocol,
                 )
-                self.async_set_updated_data({})
+                self._safe_notify()
 
             except Exception as err:
                 if client is not None:
@@ -1116,56 +1116,130 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 self._safe_notify()
             return ok
 
+    async def _send_dm_sks_raw_locked(
+        self, command: bytes, on_sent: Any = None
+    ) -> bool:
+        if self._shutting_down:
+            return False
+        if not self._is_connected or not self._client or not self._client.is_connected:
+            _LOGGER.debug("Not connected, attempting to connect before sending command")
+            await self.async_connect()
+            if self._shutting_down or not self._is_connected or not self._client or not self._client.is_connected:
+                if not self._shutting_down:
+                    _LOGGER.warning("Cannot send command: BLE connection failed")
+                return False
+
+        if not self._write_char_uuid:
+            self._write_char_uuid = self._find_write_char()
+            if not self._write_char_uuid:
+                _LOGGER.error("Client or write characteristic not available")
+                return False
+
+        needs_reconnect = False
+        try:
+            await asyncio.wait_for(
+                self._client.write_gatt_char(
+                    self._write_char_uuid, command, response=False
+                ),
+                timeout=COMMAND_TIMEOUT,
+            )
+            if self._shutting_down:
+                return False
+            if on_sent is not None:
+                on_sent()
+            _LOGGER.debug("Command sent: %s", command.hex())
+            # Small pacing delay matching the toilet MCU buffer processing window
+            await asyncio.sleep(0.15)
+            return not self._shutting_down
+        except Exception as err:
+            needs_reconnect = True
+            _LOGGER.error("Failed to send command: %s", err)
+            stale = self._client
+            self._client = None
+            self._is_connected = False
+            self._write_char_uuid = None
+            try:
+                self._safe_notify()
+            finally:
+                if stale is not None:
+                    await self._disconnect_client_shielded(stale)
+            return False
+        finally:
+            if needs_reconnect and not self._shutting_down:
+                self._schedule_reconnect()
+
     async def _send_dm_sks_raw_impl(self, command: bytes) -> bool:
+        async with self._command_lock:
+            return await self._send_dm_sks_raw_locked(command)
+
+    async def _send_dm_sks_toilet_command_impl(
+        self,
+        function: int,
+        param1: int | None = None,
+        param2: int | None = None,
+        param3: int | None = None,
+    ) -> bool:
         async with self._command_lock:
             if self._shutting_down:
                 return False
-            if not self._is_connected or not self._client or not self._client.is_connected:
-                _LOGGER.debug("Not connected, attempting to connect before sending command")
-                await self.async_connect()
-                if self._shutting_down or not self._is_connected or not self._client or not self._client.is_connected:
-                    if not self._shutting_down:
-                        _LOGGER.warning("Cannot send command: BLE connection failed")
-                    return False
+            if self._protocol == PROTOCOL_SKS:
+                p1 = param1 if param1 is not None else 0
+                p2 = param2 if param2 is not None else 0
+                command = build_sks_command(function, [p1, p2])
 
-            if not self._write_char_uuid:
-                self._write_char_uuid = self._find_write_char()
-                if not self._write_char_uuid:
-                    _LOGGER.error("Client or write characteristic not available")
-                    return False
+                def _commit_sks() -> None:
+                    if function in SKS_SLIDER_FUNCTION_TO_KEY:
+                        self._last_values[SKS_SLIDER_FUNCTION_TO_KEY[function]] = p1
+                        self._safe_notify()
 
-            needs_reconnect = False
-            try:
-                await asyncio.wait_for(
-                    self._client.write_gatt_char(
-                        self._write_char_uuid, command, response=False
-                    ),
-                    timeout=COMMAND_TIMEOUT,
-                )
-                if self._shutting_down:
-                    return False
-                _LOGGER.debug("Command sent: %s", command.hex())
-                # Small pacing delay matching the toilet MCU buffer processing window
-                await asyncio.sleep(0.15)
-                return not self._shutting_down
-            except Exception as err:
-                needs_reconnect = True
-                _LOGGER.error("Failed to send command: %s", err)
-                if self._client:
-                    stale = self._client
-                    self._client = None
-                    self._is_connected = False
-                    self._write_char_uuid = None
-                    self.async_set_updated_data({})
-                    await self._disconnect_client_shielded(stale)
-                else:
-                    self._is_connected = False
-                    self._write_char_uuid = None
-                    self.async_set_updated_data({})
-                return False
-            finally:
-                if needs_reconnect and not self._shutting_down:
-                    self._schedule_reconnect()
+                return await self._send_dm_sks_raw_locked(command, on_sent=_commit_sks)
+
+            # DM Protocol: exact behavior reverse-engineered from DM Toilet Control app
+            # (ble/manager.js sendCommand). Build frame and commit cache only after
+            # cancellation checkpoints pass and the write succeeds.
+            pressure = self._dm_pressure
+            position = self._dm_position
+            water_temp = self._dm_water_temp
+            wind_temp = self._dm_wind_temp
+            seat_temp = self._dm_seat_temp
+            updated_keys: dict[str, int] = {}
+
+            if function == DM_FUNC_WATER_PRESSURE:
+                if param1 is not None:
+                    pressure = int(param1)
+                p1, p2, p3 = pressure, 0, 0
+                updated_keys["pressure"] = pressure
+            elif function == DM_FUNC_POSITION:
+                if param1 is not None:
+                    position = int(param1)
+                p1, p2, p3 = position, 0, 0
+                updated_keys["position"] = position
+            else:
+                if function == DM_FUNC_WATER_TEMP and param1 is not None:
+                    water_temp = int(param1)
+                    updated_keys["water_temp"] = water_temp
+                elif function == DM_FUNC_WIND_TEMP and param1 is not None:
+                    wind_temp = int(param1)
+                    updated_keys["wind_temp"] = wind_temp
+                elif function == DM_FUNC_SEAT_TEMP and param1 is not None:
+                    seat_temp = int(param1)
+                    updated_keys["seat_temp"] = seat_temp
+
+                # All other commands (buttons, toggles, flush, etc.) piggyback current temperatures
+                p1, p2, p3 = water_temp, wind_temp, seat_temp
+
+            command = build_dm_command(DM_TYPE_TOILET, function, p1, p2, p3)
+
+            def _commit_dm() -> None:
+                self._dm_pressure = pressure
+                self._dm_position = position
+                self._dm_water_temp = water_temp
+                self._dm_wind_temp = wind_temp
+                self._dm_seat_temp = seat_temp
+                self._last_values.update(updated_keys)
+                self._safe_notify()
+
+            return await self._send_dm_sks_raw_locked(command, on_sent=_commit_dm)
 
     async def send_raw_command(self, command: bytes) -> bool:
         """Send a raw frame on the write characteristic with sequential locking."""
@@ -1184,47 +1258,9 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         if self._protocol == PROTOCOL_HEGII:
             return await self._send_hegii_command(function, param1)
 
-        if self._protocol == PROTOCOL_SKS:
-            p1 = param1 if param1 is not None else 0
-            p2 = param2 if param2 is not None else 0
-            command = build_sks_command(function, [p1, p2])
-            if function in SKS_SLIDER_FUNCTION_TO_KEY:
-                self._last_values[SKS_SLIDER_FUNCTION_TO_KEY[function]] = p1
-                self.async_set_updated_data({})
-        else:
-            # DM Protocol: exact behavior reverse-engineered from DM Toilet Control app
-            # (ble/manager.js sendCommand)
-            if function == DM_FUNC_WATER_PRESSURE:
-                if param1 is not None:
-                    self._dm_pressure = int(param1)
-                p1, p2, p3 = self._dm_pressure, 0, 0
-                self._last_values["pressure"] = self._dm_pressure
-            elif function == DM_FUNC_POSITION:
-                if param1 is not None:
-                    self._dm_position = int(param1)
-                p1, p2, p3 = self._dm_position, 0, 0
-                self._last_values["position"] = self._dm_position
-            else:
-                # Update temperature if this command is one of the temp sliders
-                if function == DM_FUNC_WATER_TEMP and param1 is not None:
-                    self._dm_water_temp = int(param1)
-                    self._last_values["water_temp"] = self._dm_water_temp
-                elif function == DM_FUNC_WIND_TEMP and param1 is not None:
-                    self._dm_wind_temp = int(param1)
-                    self._last_values["wind_temp"] = self._dm_wind_temp
-                elif function == DM_FUNC_SEAT_TEMP and param1 is not None:
-                    self._dm_seat_temp = int(param1)
-                    self._last_values["seat_temp"] = self._dm_seat_temp
-
-                # All other commands (buttons, toggles, flush, etc.) piggyback current temperatures
-                p1 = self._dm_water_temp
-                p2 = self._dm_wind_temp
-                p3 = self._dm_seat_temp
-
-            command = build_dm_command(DM_TYPE_TOILET, function, p1, p2, p3)
-            self.async_set_updated_data({})
-
-        return await self.send_raw_command(command)
+        return await self._run_owned_op(
+            self._send_dm_sks_toilet_command_impl(function, param1, param2, param3)
+        )
 
     # --------------------------------------------------------------
     # Ambient light (DM type 0x03)
