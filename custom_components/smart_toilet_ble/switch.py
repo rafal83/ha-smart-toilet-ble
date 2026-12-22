@@ -6,6 +6,7 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -69,6 +70,8 @@ class SmartToiletSwitch(SmartToiletEntity, SwitchEntity):
             )
             if self.coordinator.protocol == PROTOCOL_HEGII:
                 self.async_write_ha_state()
+                if not success:
+                    raise HomeAssistantError(f"Failed to turn on {self._switch_def.id}")
             elif success and self._switch_def.has_state:
                 self._attr_is_on = True
                 self.async_write_ha_state()
@@ -81,6 +84,8 @@ class SmartToiletSwitch(SmartToiletEntity, SwitchEntity):
             )
             if self.coordinator.protocol == PROTOCOL_HEGII:
                 self.async_write_ha_state()
+                if not success:
+                    raise HomeAssistantError(f"Failed to turn off {self._switch_def.id}")
             elif success and self._switch_def.has_state:
                 self._attr_is_on = False
                 self.async_write_ha_state()

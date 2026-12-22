@@ -25,20 +25,24 @@ class SmartToiletEntity(CoordinatorEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return device info, dynamically populated for Hegii models."""
-        model_name = getattr(self.coordinator.model, "name", "BLE Smart Toilet")
-        sw_version = "1.0"
+        """Return device info without overwriting persisted Hegii metadata."""
         if self.coordinator.protocol == PROTOCOL_HEGII:
+            info = DeviceInfo(
+                identifiers={(DOMAIN, self.coordinator.mac_address)},
+                name=self.coordinator.device_name,
+                manufacturer=getattr(self.coordinator.model, "manufacturer", "Hegii"),
+            )
             if self.coordinator.hegii_state.model_label:
-                model_name = self.coordinator.hegii_state.model_label
+                info["model"] = self.coordinator.hegii_state.model_label
             if self.coordinator.hegii_state.sw_version:
-                sw_version = self.coordinator.hegii_state.sw_version
+                info["sw_version"] = self.coordinator.hegii_state.sw_version
+            return info
         return DeviceInfo(
             identifiers={(DOMAIN, self.coordinator.mac_address)},
             name=self.coordinator.device_name,
             manufacturer=getattr(self.coordinator.model, "manufacturer", "Smart Toilet"),
-            model=model_name,
-            sw_version=sw_version,
+            model=getattr(self.coordinator.model, "name", "BLE Smart Toilet"),
+            sw_version="1.0",
         )
 
     @property

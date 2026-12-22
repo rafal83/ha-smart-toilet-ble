@@ -42,7 +42,7 @@ Intégration Home Assistant pour contrôler vos WC intelligents via BLE. Support
 
 ### Via HACS (recommandé)
 1. HACS > Integrations > Menu "..." > Custom repositories
-2. Ajouter `https://github.com/rafal83/ha-smart-toilet-ble` en catégorie **Integration**
+2. Ajouter `https://github.com/rafal83/ha-smart-toilet-ble` en catégorie **Integration** (pour la branche Hegii avant fusion en amont, utilisez `https://github.com/cold-snap/ha-smart-toilet-ble`, branche `feat/hegii-protocol`, ou une installation manuelle)
 3. Installer "Smart Toilet BLE"
 4. Redémarrer HA
 
@@ -52,7 +52,7 @@ Copier le dossier `custom_components/smart_toilet_ble/` dans `/config/custom_com
 ### Configurer
 ```
 Paramètres > Appareils & services > Ajouter une intégration > "Smart Toilet BLE"
-1. Choisir le modèle (DM Smart Toilet ou SKS)
+1. Choisir le modèle (DM Smart Toilet, SKS Smart Toilet ou Hegii Smart Toilet)
 2. Scanner ou saisir l'adresse MAC
 ```
 
@@ -91,7 +91,7 @@ Paramètres > Appareils & services > Ajouter une intégration > "Smart Toilet BL
 | `number` | 6 | Contrôles / Config | Seat / Water / Wind Temperature (`0–5`), Water Pressure / Nozzle Position (`1–5`), Radar Level (`1–5`, config) — état réel via `0xA6 0x04` |
 | `sensor` | 17 | Mesures / Diag | Connexion (`Connected` / `Standby` / `Disconnected`), températures réelles (siège, eau entrée/sortie, séchoir, ambiante), jours sous tension, chasses, code erreur, modèle détecté (+ diagnostics désactivés par défaut) |
 
-> **Hegii safety note**: Never power-cycle a smart toilet via a smart plug, and do not automate flush, wash, or blow-dry actions. Use `poll_interval` in Options (`300s` default, `0` to disable background polling) — connections are opened on demand and released immediately so the mobile app stays usable. See [docs/HEGII_PROTOCOL.md](./docs/HEGII_PROTOCOL.md) / [docs/HEGII_PROTOCOL.zh-CN.md](./docs/HEGII_PROTOCOL.zh-CN.md).
+> **Hegii safety note**: Never power-cycle a smart toilet via a smart plug, and do not automate flush, wash, or blow-dry actions. Use `poll_interval` in Options (`300s` default, `0` to disable background polling) — connections are opened on demand and released immediately so the mobile app stays usable. Auto-discovery matches `local_name: HG_*` and `service_uuid: 00002e00-...`; `0xABCD` manufacturer data is parsed during discovery/manual scan to resolve MAC, model, and firmware. See [docs/HEGII_PROTOCOL.md](./docs/HEGII_PROTOCOL.md) / [docs/HEGII_PROTOCOL.zh-CN.md](./docs/HEGII_PROTOCOL.zh-CN.md).
 
 ## Exemple de Dashboard
 

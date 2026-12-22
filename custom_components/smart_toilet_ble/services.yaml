@@ -146,7 +146,7 @@ set_temperature:
               value: "wind"
     level:
       name: Level
-      description: Temperature level from 0 (off) to 5 (maximum).
+      description: Temperature level (DM 0-3, SKS 0-2, Hegii 0-5).
       example: "3"
       required: true
       selector:
@@ -169,7 +169,7 @@ set_pressure:
           integration: smart_toilet_ble
     level:
       name: Level
-      description: Water pressure level from 0 (minimum) to 5 (maximum).
+      description: Water pressure level (DM 0-3, SKS 0-2, Hegii 1-5).
       example: "3"
       required: true
       selector:

@@ -4,6 +4,7 @@ from __future__ import annotations
 from homeassistant.components.number import NumberEntity, NumberMode, RestoreNumber
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -90,3 +91,6 @@ class SmartToiletNumber(SmartToiletEntity, RestoreNumber, NumberEntity):
         success = await self.coordinator.send_toilet_command(self._function, level)
         if success:
             self.async_write_ha_state()
+        elif self.coordinator.protocol == PROTOCOL_HEGII:
+            self.async_write_ha_state()
+            raise HomeAssistantError(f"Failed to set {self._number_id} to {level}")

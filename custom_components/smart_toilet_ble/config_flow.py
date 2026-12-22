@@ -329,19 +329,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class OptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options flow for Smart Toilet BLE.
 
-    self.config_entry is provided by Home Assistant.
+    Uses async_get_entry(self.handler) for HA 2024.11 compatibility without
+    triggering self.config_entry setter deprecations on newer HA releases.
     """
+
+    def _get_entry(self) -> config_entries.ConfigEntry:
+        entry = self.hass.config_entries.async_get_entry(self.handler)
+        if entry is None:
+            raise ValueError(f"Config entry {self.handler} not found")
+        return entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
+        entry = self._get_entry()
         if user_input is not None:
             # The coordinator only reads entry.data: persist the changes there.
             # The update listener registered in async_setup_entry reloads the entry.
             self.hass.config_entries.async_update_entry(
-                self.config_entry,
-                data={**self.config_entry.data, **user_input},
+                entry,
+                data={**entry.data, **user_input},
             )
             return self.async_create_entry(title="", data={})
 
@@ -351,11 +359,11 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             for model_id, model in TOILET_MODELS.items()
         ]
 
-        current_model = self.config_entry.data.get("model", DEFAULT_MODEL)
+        current_model = entry.data.get("model", DEFAULT_MODEL)
         fields: dict[Any, Any] = {
             vol.Optional(
                 "name",
-                default=self.config_entry.data.get("name", "Smart Toilet")
+                default=entry.data.get("name", "Smart Toilet")
             ): str,
             vol.Optional(
                 "model",
@@ -372,7 +380,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 vol.Optional(
                     "poll_interval",
                     default=int(
-                        self.config_entry.data.get(
+                        entry.data.get(
                             "poll_interval", HEGII_POLL_INTERVAL_DEFAULT
                         )
                     ),

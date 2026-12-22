@@ -4,6 +4,7 @@ from __future__ import annotations
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -63,9 +64,13 @@ class SmartToiletButton(SmartToiletEntity, ButtonEntity):
     async def async_press(self) -> None:
         """Press the button."""
         if self._button_id == "refresh" and self.coordinator.protocol == PROTOCOL_HEGII:
-            await self.coordinator.async_refresh_hegii()
+            ok = await self.coordinator.async_refresh_hegii()
+            if not ok:
+                raise HomeAssistantError("Failed to refresh Hegii toilet status")
             return
         if self._command:
-            await self.coordinator.send_toilet_command(
+            ok = await self.coordinator.send_toilet_command(
                 self._command.function, self._command.param
             )
+            if self.coordinator.protocol == PROTOCOL_HEGII and not ok:
+                raise HomeAssistantError(f"Failed to execute Hegii command: {self._button_id}")
