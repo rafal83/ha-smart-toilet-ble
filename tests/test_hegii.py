@@ -1986,6 +1986,60 @@ class TestHegiiCoordinator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake.written), 1)
         self.assertEqual(fake.written[0][6], 0)
 
+    async def test_hegii_connection_status_no_transient_connected_on_poll(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        published: list[tuple[str, bool]] = []
+        orig_update = coord.async_set_updated_data
+
+        def spy_update(data):
+            published.append((coord.hegii_connection_status, coord.is_connected))
+            return orig_update(data)
+
+        coord.async_set_updated_data = spy_update
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            return _FakeBleakClient(disconnected_callback=disconnected_callback)
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            self.assertTrue(await coord.async_refresh_hegii(subs=(0x04,)))
+            published.clear()
+            self.assertTrue(await coord.async_refresh_hegii(subs=(0x04,)))
+
+        self.assertTrue(published)
+        self.assertTrue(any(conn for _, conn in published))
+        self.assertEqual({status for status, _ in published}, {"Standby"})
+
+    async def test_update_hegii_device_registry_prefers_by_identifier(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        coord._hegii_state.main_type = 28
+        coord._hegii_state.sub_type = 8
+        coord._hegii_state.main_brd = 100
+        coord._hegii_state.recv_brd = 101
+        calls: list[tuple] = []
+
+        class _ModernDevReg:
+            def __init__(self):
+                self.updates = []
+                self.device = types.SimpleNamespace(id="dev-modern")
+
+            def async_get_device_by_identifier(self, identifier, config_entry_id):
+                calls.append(("by_identifier", identifier, config_entry_id))
+                return self.device
+
+            def async_update_device(self, device_id, **kwargs):
+                self.updates.append((device_id, kwargs))
+
+        modern_reg = _ModernDevReg()
+        with patch.object(self.pkg.dr, "async_get", return_value=modern_reg):
+            coord._update_hegii_device_registry()
+
+        self.assertEqual(
+            calls,
+            [("by_identifier", (self.pkg.DOMAIN, self.entry.data["mac_address"]), self.entry.entry_id)],
+        )
+        self.assertEqual(len(modern_reg.updates), 1)
+        self.assertEqual(modern_reg.updates[0][0], "dev-modern")
+
 
 if __name__ == "__main__":
     unittest.main()

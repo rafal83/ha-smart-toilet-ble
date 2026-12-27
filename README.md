@@ -25,10 +25,11 @@ Intégration Home Assistant pour contrôler vos WC intelligents via BLE. Support
 
 ## Limitations connues
 
-- **Aucune remontée d'état du WC** : le firmware DM ne renvoie aucune notification BLE (confirmé par reverse-engineering de l'app officielle DM Toilet Control v1.0.6, qui ne s'abonne d'ailleurs à aucune notify). Conséquence :
+- **Pour DM (unidirectionnel)** : le firmware DM ne renvoie aucune notification BLE (confirmé par reverse-engineering de l'app officielle DM Toilet Control v1.0.6, qui ne s'abonne à aucune notify). Conséquence :
   - Les actions ponctuelles (Flush, Wash, Cover, Power, etc.) sont exposées comme des **boutons** plutôt que des switches, car aucun toggle ne pourrait refléter l'état réel.
   - Les vrais switches restants (Auto Flush, Auto Foam, Aging Mode, Virtual Seat, User Presets) utilisent `assumed_state` : HA mémorise la dernière commande envoyée mais ne peut pas savoir si l'utilisateur a appuyé sur la télécommande physique entretemps.
   - Les sliders affichent la dernière valeur envoyée depuis HA (pas la valeur réelle si elle a été modifiée par la télécommande).
+- **Pour Hegii** : retour d'état réel via notifications BLE et lecture de confirmation après écriture ; les sessions sont ouvertes à la demande puis refermées pour laisser l'application mobile utilisable.
 
 ## Modèles supportés
 
@@ -42,7 +43,7 @@ Intégration Home Assistant pour contrôler vos WC intelligents via BLE. Support
 
 ### Via HACS (recommandé)
 1. HACS > Integrations > Menu "..." > Custom repositories
-2. Ajouter `https://github.com/rafal83/ha-smart-toilet-ble` en catégorie **Integration** (pour la branche Hegii avant fusion en amont, utilisez `https://github.com/cold-snap/ha-smart-toilet-ble`, branche `feat/hegii-protocol`, ou une installation manuelle)
+2. Ajouter `https://github.com/rafal83/ha-smart-toilet-ble` en catégorie **Integration**
 3. Installer "Smart Toilet BLE"
 4. Redémarrer HA
 
@@ -57,7 +58,7 @@ Paramètres > Appareils & services > Ajouter une intégration > "Smart Toilet BL
 ```
 
 ### Quick Start (English)
-1. **HACS**: Add `https://github.com/rafal83/ha-smart-toilet-ble` as a custom **Integration** repository (or `https://github.com/cold-snap/ha-smart-toilet-ble` branch `feat/hegii-protocol` before upstream merge), install **Smart Toilet BLE**, and restart Home Assistant.
+1. **HACS**: Add `https://github.com/rafal83/ha-smart-toilet-ble` as a custom **Integration** repository, install **Smart Toilet BLE**, and restart Home Assistant.
 2. **Manual**: Copy `custom_components/smart_toilet_ble/` to `/config/custom_components/smart_toilet_ble/` and restart Home Assistant.
 3. **Configure**: Go to **Settings > Devices & services > Add integration > Smart Toilet BLE**, pick **DM**, **SKS**, or **Hegii Smart Toilet**, then scan or enter the MAC address. See [docs/HEGII_PROTOCOL.md](./docs/HEGII_PROTOCOL.md) for Hegii protocol details.
 
@@ -94,7 +95,7 @@ Paramètres > Appareils & services > Ajouter une intégration > "Smart Toilet BL
 | `switch` | 3 | Contrôles | Ambient / Decorative Light (`0x2F`), Energy Saving (`0x26`), Auto Night Light (`0x25`) — état réel via `0xA6 0x05` |
 | `switch` | 13 | Configuration | Auto Open Cover, Auto Flush, Smart Seat Temp, Electrolyzed Water, Deodorizer, Silent Mode (inversé), Foot Sensor, Moisturize, Holiday, Close Lid Flush, Auto Foam, Anti-Scale Tube, Urine Flush |
 | `number` | 6 | Contrôles / Config | Seat / Water / Wind Temperature (`0–5`), Water Pressure / Nozzle Position (`1–5`), Radar Level (`1–5`, config) — état réel via `0xA6 0x04` |
-| `sensor` | 17 | Mesures / Diag | Connexion (`Connected` / `Standby` / `Disconnected`), températures réelles (siège, eau entrée/sortie, séchoir, ambiante), jours sous tension, chasses, code erreur, modèle détecté (+ diagnostics désactivés par défaut) |
+| `sensor` | 17 | Mesures / Diag | Connexion (`Standby` / `Disconnected`), températures réelles (siège, eau entrée/sortie, séchoir, ambiante), jours sous tension, chasses, code erreur, modèle détecté (+ diagnostics désactivés par défaut) |
 
 > **Hegii safety note**: Never power-cycle a smart toilet via a smart plug, and do not automate flush, wash, or blow-dry actions. Use `poll_interval` in Options (`300s` default, `0` to disable background polling) — connections are opened on demand and released immediately so the mobile app stays usable. Auto-discovery matches `local_name: HG_*` and `service_uuid: 00002e00-...`; `0xABCD` manufacturer data is parsed during discovery/manual scan to resolve MAC, model, and firmware. See [docs/HEGII_PROTOCOL.md](./docs/HEGII_PROTOCOL.md) / [docs/HEGII_PROTOCOL.zh-CN.md](./docs/HEGII_PROTOCOL.zh-CN.md).
 
@@ -147,7 +148,8 @@ HA choisit automatiquement la bonne langue selon le profil utilisateur. Pour ajo
 ## Documentation
 
 - [Guide d'installation détaillé](./INSTALLATION_GUIDE.md)
-- [Documentation du protocole BLE](./BLE_PROTOCOL_DOCUMENTATION.md) (codes function réels après reverse de l'app DM)
+- [Documentation du protocole BLE (DM / SKS)](./BLE_PROTOCOL_DOCUMENTATION.md)
+- [Documentation du protocole BLE Hegii (EN)](./docs/HEGII_PROTOCOL.md) · [(中文)](./docs/HEGII_PROTOCOL.zh-CN.md)
 - [Référence rapide des trames](./QUICK_REFERENCE.md)
 
 ## Prérequis

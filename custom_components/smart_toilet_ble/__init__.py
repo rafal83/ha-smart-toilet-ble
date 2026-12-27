@@ -373,8 +373,7 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
 
     @property
     def hegii_connection_status(self) -> str:
-        if self._is_connected:
-            return "Connected"
+        """Report steady link health without transient short-session churn."""
         if self._hegii_last_ok is True:
             return "Standby"
         return "Disconnected"
@@ -820,7 +819,14 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             return
         try:
             dev_reg = dr.async_get(self.hass)
-            device = dev_reg.async_get_device(identifiers={(DOMAIN, self._mac_address)})
+            if hasattr(dev_reg, "async_get_device_by_identifier"):
+                device = dev_reg.async_get_device_by_identifier(
+                    (DOMAIN, self._mac_address), self._entry.entry_id
+                )
+            else:
+                device = dev_reg.async_get_device(
+                    identifiers={(DOMAIN, self._mac_address)}
+                )
             if device is None:
                 return
             kwargs: dict[str, Any] = {}

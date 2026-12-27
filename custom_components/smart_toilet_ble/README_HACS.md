@@ -1,16 +1,16 @@
 # Smart Toilet BLE - Home Assistant Integration
 
 Intégration Home Assistant pour contrôler vos WC intelligents via BLE. Supporte les protocoles
-DM (DM Smart Toilet) et SKS.
+**DM**, **SKS** et **Hegii (恒洁)**.
 
 ## Fonctionnalités
 
 - **Configuration via UI** (pas de YAML)
-- **Scan BLE** intégré pour trouver les WC
+- **Scan BLE et découverte automatique**
 - **Reconnexion automatique** via `bleak-retry-connector`
-- **2 protocoles** : DM (`DM Toilet Control v1.0.6`) et SKS (`com.sks.toilet v1.1.3`)
+- **3 protocoles** : DM (`DM Toilet Control v1.0.6`), SKS (`com.sks.toilet v1.1.3`) et Hegii (`恒洁云`, avec retour d'état réel)
 - **Lumière ambiante** RGB + luminosité + 7 modes, en une seule trame BLE
-- **UI multilingue** : français et anglais (extensible)
+- **UI multilingue** : français, anglais et chinois simplifié (`fr` / `en` / `zh-Hans`)
 - **Section Configuration** dans HA pour ranger les réglages avancés à part
 
 ## Modèles supportés
@@ -19,6 +19,7 @@ DM (DM Smart Toilet) et SKS.
 |--------|-----------|---------------|
 | DM Smart Toilet | DM (`0xAA`, 8 octets fixes) | DM Toilet Control |
 | SKS Smart Toilet | SKS (`0x33`, taille variable) | com.sks.toilet |
+| Hegii Smart Toilet | Hegii (`0xAA`, `0x2E00/0x2E10/0x2E11`) | 恒洁云 |
 
 ## Installation
 
@@ -49,12 +50,18 @@ DM (DM Smart Toilet) et SKS.
 - 12 sliders (6 Contrôles + 6 Configuration)
 - 1 capteur (connexion)
 
+### Hegii Smart Toilet (恒洁)
+
+- 16 boutons (Flush, Stop, Cover / Ring / Close Cover, Wash variantes, Blow Dry, Night Light Trigger, Foam, Nozzle Clean, Refresh)
+- 3 switches Contrôles (Ambient Light, Energy Saving, Auto Night Light)
+- 13 switches Configuration (Auto Open Cover, Auto Flush, Smart Seat Temp, Electrolyzed Water, Deodorizer, Silent Mode inversé, etc.)
+- 6 sliders (températures, pression, position, radar)
+- 17 capteurs (connexion `Standby` / `Disconnected`, températures réelles, jours, chasses, erreur, modèle + diagnostics désactivés par défaut)
+
 ## Limitations
 
-Le firmware DM est unidirectionnel — il n'envoie **aucune notification BLE**. Conséquence :
-- Les actions ponctuelles sont des **boutons** (pas des switches), pour ne pas afficher d'état faux
-- Les switches restants utilisent `assumed_state` : HA ne sait pas si l'utilisateur a appuyé sur la
-  télécommande physique entre temps
+- **DM (unidirectionnel)** : le firmware ne renvoie aucune notification BLE. Les actions ponctuelles sont des **boutons** et les switches restants utilisent `assumed_state`.
+- **Hegii** : vérifié matériellement sur `H5_HCE890A01` (Main `V115` / Recv `V108`), catalogue best-effort de 195 modèles ; sessions ouvertes à la demande pour libérer la connexion mobile.
 
 ## Prérequis
 
