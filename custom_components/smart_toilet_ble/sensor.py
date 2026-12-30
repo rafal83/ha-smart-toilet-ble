@@ -112,4 +112,8 @@ class SmartToiletSensor(SmartToiletEntity, SensorEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
+        if self.coordinator.protocol == PROTOCOL_HEGII:
+            if self._key == "connection":
+                return True
+            return not self.coordinator.hegii_state_stale
         return True

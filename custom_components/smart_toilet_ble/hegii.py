@@ -11,6 +11,7 @@ service and 0xAA frame protocol.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 # GATT UUIDs
@@ -52,6 +53,20 @@ HEGII_QUERY_SEQUENCE: tuple[int, ...] = (
     HEGII_SUB_STATS,
 )
 
+# Full refresh requires levels and auto settings; missing status/version/stats/
+# error replies are tolerated so models that do not implement every subcommand
+# still report Standby instead of Disconnected.
+HEGII_MANDATORY_SUBS: frozenset[int] = frozenset({
+    HEGII_SUB_LEVEL,
+    HEGII_SUB_AUTO_SET,
+})
+HEGII_OPTIONAL_SUBS: frozenset[int] = frozenset({
+    HEGII_SUB_VERSION,
+    HEGII_SUB_STATUS,
+    HEGII_SUB_ERROR,
+    HEGII_SUB_STATS,
+})
+
 # Control command opcodes (level sliders)
 HEGII_CMD_POSITION = 0x0F
 HEGII_CMD_WATER_TEMP = 0x15
@@ -76,6 +91,45 @@ HEGII_CMD_COMFORT_WASH = 0x14
 HEGII_CMD_BLOW_DRY = 0x17
 HEGII_CMD_NIGHT_LIGHT = 0x1F
 HEGII_CMD_NOZZLE_CLEAN = 0x29
+
+# One-shot physical actions: never automatically retry after transmission.
+HEGII_NON_IDEMPOTENT_CMDS: frozenset[int] = frozenset({
+    HEGII_CMD_FLUSH,
+    HEGII_CMD_SMALL_FLUSH,
+    HEGII_CMD_COVER,
+    HEGII_CMD_RING,
+    HEGII_CMD_CLOSE_COVER,
+    HEGII_CMD_POWER_WASH,
+    HEGII_CMD_BUTT_WASH,
+    HEGII_CMD_WOMEN_WASH,
+    HEGII_CMD_MOVE_CLEAN,
+    HEGII_CMD_FOAM,
+    HEGII_CMD_COMFORT_WASH,
+    HEGII_CMD_BLOW_DRY,
+    HEGII_CMD_NIGHT_LIGHT,
+    HEGII_CMD_NOZZLE_CLEAN,
+})
+
+
+class HegiiCommandOutcome(str, Enum):
+    """Result classification for a Hegii command attempt."""
+
+    CONFIRMED = "confirmed"
+    TRANSMITTED = "transmitted"
+    UNCONFIRMED = "unconfirmed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class HegiiCommandResult:
+    """Outcome of a single Hegii command attempt."""
+
+    function: int | None
+    outcome: HegiiCommandOutcome
+    transmitted: bool
+    confirmed: bool
+    reason: str | None = None
+
 
 # Control command opcodes (settings / switches)
 HEGII_CMD_AUTO_OPEN_COVER = 0x20
@@ -745,6 +799,81 @@ def apply_hegii_frame(state: HegiiState, frame: HegiiFrame) -> bool:
         return True
 
     return False
+
+
+_HEGII_STATUS_FIELDS: tuple[str, ...] = (
+    "work_mode",
+    "in_water_temp",
+    "out_water_temp",
+    "dry_temp_actual",
+    "seat_temp_actual",
+    "env_temp",
+    "water_box_state",
+    "water_box_volume",
+    "radar_distance",
+    "seat_status_raw",
+    "flush_state_raw",
+    "flush_motor_speed",
+    "cover_ring_state",
+    "cover_angle_adc",
+    "ring_angle_adc",
+    "touch_hall_adc",
+    "water_flow",
+)
+
+_HEGII_STATS_FIELDS: tuple[str, ...] = (
+    "power_on_days",
+    "butt_wash_count",
+    "women_wash_count",
+    "tongbian_count",
+    "move_wash_count",
+    "dry_count",
+    "flush_count",
+    "massage_count",
+    "open_cover_count",
+    "open_ring_count",
+)
+
+_HEGII_VOLATILE_SUBS: tuple[int, ...] = (
+    HEGII_SUB_STATUS,
+    HEGII_SUB_LEVEL,
+    HEGII_SUB_AUTO_SET,
+    HEGII_SUB_TRIG,
+    HEGII_SUB_STATS,
+    HEGII_SUB_ERROR,
+)
+
+
+def clear_hegii_sub(state: HegiiState, sub: int) -> None:
+    """Clear cached fields populated by a single Hegii subcommand.
+
+    HEGII_SUB_VERSION is intentionally preserved so Device Registry metadata
+    (model/firmware) is not overwritten during transient communication errors.
+    """
+    if sub == HEGII_SUB_STATUS:
+        for field_name in _HEGII_STATUS_FIELDS:
+            setattr(state, field_name, None)
+    elif sub == HEGII_SUB_LEVEL:
+        state.current_setting = None
+        state.levels.clear()
+        state.close_cover_flush_time = None
+    elif sub == HEGII_SUB_AUTO_SET:
+        state.auto_set_mask = None
+        state.invalid_switch_bits.clear()
+    elif sub == HEGII_SUB_TRIG:
+        state.trig_mask = None
+    elif sub == HEGII_SUB_STATS:
+        for field_name in _HEGII_STATS_FIELDS:
+            setattr(state, field_name, None)
+    elif sub == HEGII_SUB_ERROR:
+        state.errors = None
+        state.active_errors.clear()
+
+
+def clear_hegii_volatile_state(state: HegiiState) -> None:
+    """Clear all non-version cached Hegii state after a communication failure."""
+    for sub in _HEGII_VOLATILE_SUBS:
+        clear_hegii_sub(state, sub)
 
 
 def format_hegii_sensor_value(state: HegiiState, key: str) -> Any:

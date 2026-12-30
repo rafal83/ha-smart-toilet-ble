@@ -94,6 +94,8 @@ class SmartToiletSwitch(SmartToiletEntity, SwitchEntity):
     def is_on(self) -> bool | None:
         """Return true if the switch is on."""
         if self.coordinator.protocol == PROTOCOL_HEGII:
+            if self.coordinator.hegii_state_stale:
+                return None
             return self.coordinator.hegii_state.get_switch_state(self._switch_def.id)
         if not self._switch_def.has_state:
             return None

@@ -79,6 +79,8 @@ class SmartToiletNumber(SmartToiletEntity, RestoreNumber, NumberEntity):
     def native_value(self) -> float | None:
         """Return live device level for Hegii, or last commanded value for DM/SKS."""
         if self.coordinator.protocol == PROTOCOL_HEGII:
+            if self.coordinator.hegii_state_stale:
+                return None
             val = self.coordinator.hegii_state.get_level(self._number_id)
             return float(val) if val is not None else None
         if hasattr(self.coordinator, '_last_values') and self._number_id in self.coordinator._last_values:

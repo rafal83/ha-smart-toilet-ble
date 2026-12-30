@@ -307,10 +307,15 @@ class HegiiSessionManager:
 
     @asynccontextmanager
     async def open_session(
-        self, on_disconnect_cb: Callable[[Any, int], None]
+        self,
+        on_disconnect_cb: Callable[[Any, int], None],
+        *,
+        max_attempts: int = 3,
     ) -> AsyncIterator[HegiiSession | None]:
         """Open a single on-demand Hegii BLE session with guaranteed cleanup.
 
+        ``max_attempts`` only retries establishing the BLE connection before
+        any frame is sent; GATT writes are never retried after transmission.
         Callers must hold the coordinator command lock.
         """
         if self.is_shutting_down():
@@ -346,7 +351,7 @@ class HegiiSessionManager:
                 ble_device,
                 self._address,
                 disconnected_callback=lambda c, sid=session_id: on_disconnect_cb(c, sid),
-                max_attempts=3,
+                max_attempts=max(1, int(max_attempts)),
                 timeout=self._connect_timeout(),
             )
             if self.is_shutting_down():
