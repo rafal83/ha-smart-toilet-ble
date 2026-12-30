@@ -1,6 +1,6 @@
 # Smart Toilet BLE - Home Assistant Integration
 
-Intégration Home Assistant pour WC intelligents avec connectivité BLE. Supporte les protocoles DM et SKS.
+Intégration Home Assistant pour WC intelligents avec connectivité BLE. Supporte les protocoles **DM**, **SKS** et **Hegii (恒洁)**.
 
 [![HACS Badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
 [![Version](https://img.shields.io/github/v/release/rafal83/ha-smart-toilet-ble?style=for-the-badge&color=green)](https://github.com/rafal83/ha-smart-toilet-ble/releases)
@@ -22,6 +22,7 @@ Intégration Home Assistant pour WC intelligents avec connectivité BLE. Support
 |--------|-----------|------------------|
 | DM Smart Toilet | DM (header `0xAA`, 8 octets fixes) | DM Toilet Control v1.0.6 |
 | SKS Smart Toilet | SKS (header `0x33`, taille variable) | com.sks.toilet v1.1.3 |
+| Hegii Smart Toilet | Hegii (`0xAA`, `0x2E00/0x2E10/0x2E11`) | 恒洁云 |
 
 ## Fonctionnalités par modèle
 
@@ -53,11 +54,21 @@ Intégration Home Assistant pour WC intelligents avec connectivité BLE. Support
   saving, buzzer, display, sterilization modes, etc.) + sliders (Radar, Flush, Cover/Ring Force,
   Post-Leave Flush Time, Auto Close Delay)
 
+### Hegii Smart Toilet (恒洁)
+
+- **Retour d'état réel** : notifications BLE (`0x2E10`), confirmation après écriture, et sessions à la demande (déconnexion immédiate pour laisser l'app mobile utilisable)
+- **Compatibilité** : vérifié matériellement sur `H5_HCE890A01` (Main `V115` / Recv `V108`), avec catalogue best-effort de **195** couples `(mainType, subType)`
+- **Contrôles** : 16 boutons (Flush, Stop, Cover / Ring / Close Cover, Wash variantes, Blow Dry, Night Light Trigger, Foam, Nozzle Clean, Refresh), 3 switches de contrôle (Ambient Light, Energy Saving, Auto Night Light)
+- **Configuration** : 13 switches (Auto Open Cover, Auto Flush, Smart Seat Temp, Electrolyzed Water, Deodorizer, Silent Mode inversé, Foot Sensor, Moisturize, Holiday, Close Lid Flush, Auto Foam, Anti-Scale Tube, Urine Flush) et Radar Level (`1–5`)
+- **Niveaux** : Seat / Water / Wind Temperature (`0–5`), Water Pressure / Nozzle Position (`1–5`)
+- **Capteurs** : état de connexion (`Standby` / `Disconnected`), températures réelles (siège, eau entrée/sortie, séchoir, ambiante), jours sous tension, chasses, code erreur, modèle détecté (+ 7 diagnostics désactivés par défaut)
+- **Options** : `poll_interval` configurable (`300s` par défaut, `0` pour désactiver)
+
 ## Internationalisation
 
-Noms d'entités et config flow disponibles en français et anglais. La langue suit le profil
+Noms d'entités et config flow disponibles en français, anglais et chinois simplifié. La langue suit le profil
 utilisateur HA. Pour ajouter une langue, créer `translations/<code>.json` (s'inspirer de `en.json` /
-`fr.json`).
+`fr.json` / `zh-Hans.json`).
 
 ## Exemple de Dashboard
 
@@ -91,25 +102,28 @@ cards:
 
 ```
 custom_components/smart_toilet_ble/
-  __init__.py       # Coordinator BLE + dispatch DM/SKS + parsing notify SKS
+  __init__.py       # Coordinator BLE + dispatch DM/SKS/Hegii + parsing notify SKS
+  hegii.py          # Codec trames Hegii, modèle d'état et catalogue de 195 modèles
+  hegii_session.py  # Gestionnaire de sessions BLE à la demande pour Hegii
   const.py          # Codes function, modèles, définitions d'entités
-  config_flow.py    # Configuration UI (sélection modèle + MAC)
+  config_flow.py    # Configuration UI (sélection modèle, découverte BLE, options)
   entity.py         # Classe de base (has_entity_name=True)
   light.py          # Lumière ambiante (RGB, brightness, on/off — 1 frame)
   select.py         # Sélecteur mode de lumière
-  switch.py         # Switches ON/OFF (assumed_state)
+  switch.py         # Switches ON/OFF
   button.py         # Boutons d'action
-  number.py         # Sliders (températures, pression, position)
-  sensor.py         # Connexion
+  number.py         # Sliders (températures, pression, position, radar)
+  sensor.py         # Connexion et mesures/diagnostics Hegii
   manifest.json     # Métadonnées intégration
   strings.json      # Source des libellés (en)
   translations/
     en.json         # Anglais
     fr.json         # Français
+    zh-Hans.json    # Chinois simplifié
   services.yaml     # Services HA exposés
 ```
 
-## Protocole BLE
+## Protocoles BLE
 
 **DM** : trames fixes 8 octets `[0xAA, 0x08, type, function, p1, p2, p3, checksum]`. Codes function
 reverse-engineered depuis l'APK officielle (cf. [BLE_PROTOCOL_DOCUMENTATION.md](../../BLE_PROTOCOL_DOCUMENTATION.md)).
@@ -118,6 +132,8 @@ Type `0x02` = WC, type `0x03` = lumière ambiante (envoyée en **une seule trame
 
 **SKS** : trames variables `[0x33, function, params_len, ...params, checksum]`. Réponses notify
 parsées (header `0x55`).
+
+**Hegii** : service `0x2E00`, notify `0x2E10`, write `0x2E11` (cf. [docs/HEGII_PROTOCOL.md](../../docs/HEGII_PROTOCOL.md) / [docs/HEGII_PROTOCOL.zh-CN.md](../../docs/HEGII_PROTOCOL.zh-CN.md)). Sessions ouvertes à la demande et refermées après opération.
 
 ## Prérequis
 

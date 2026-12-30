@@ -4,11 +4,12 @@ from __future__ import annotations
 from homeassistant.components.number import NumberEntity, NumberMode, RestoreNumber
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import SmartToiletCoordinator
-from .const import DOMAIN, ICONS, get_model_number_definitions
+from .const import DOMAIN, ICONS, PROTOCOL_HEGII, get_model_number_definitions
 from .entity import SmartToiletEntity
 
 
@@ -59,13 +60,15 @@ class SmartToiletNumber(SmartToiletEntity, RestoreNumber, NumberEntity):
         self._attr_native_step = step
         self._attr_mode = NumberMode.SLIDER
         self._attr_native_unit_of_measurement = unit
-        self._attr_assumed_state = True
+        self._attr_assumed_state = coordinator.protocol != PROTOCOL_HEGII
         if is_config:
             self._attr_entity_category = EntityCategory.CONFIG
 
     async def async_added_to_hass(self) -> None:
-        """Restore the last commanded value across HA restarts (device has no feedback)."""
+        """Restore last commanded value for stateless protocols (DM/SKS)."""
         await super().async_added_to_hass()
+        if self.coordinator.protocol == PROTOCOL_HEGII:
+            return
         if self._number_id in self.coordinator._last_values:
             return
         last_data = await self.async_get_last_number_data()
@@ -74,7 +77,12 @@ class SmartToiletNumber(SmartToiletEntity, RestoreNumber, NumberEntity):
 
     @property
     def native_value(self) -> float | None:
-        """Return the last commanded value, or None if unknown (device gives no feedback)."""
+        """Return live device level for Hegii, or last commanded value for DM/SKS."""
+        if self.coordinator.protocol == PROTOCOL_HEGII:
+            if self.coordinator.hegii_state_stale:
+                return None
+            val = self.coordinator.hegii_state.get_level(self._number_id)
+            return float(val) if val is not None else None
         if hasattr(self.coordinator, '_last_values') and self._number_id in self.coordinator._last_values:
             return float(self.coordinator._last_values[self._number_id])
         return None
@@ -85,3 +93,6 @@ class SmartToiletNumber(SmartToiletEntity, RestoreNumber, NumberEntity):
         success = await self.coordinator.send_toilet_command(self._function, level)
         if success:
             self.async_write_ha_state()
+        elif self.coordinator.protocol == PROTOCOL_HEGII:
+            self.async_write_ha_state()
+            raise HomeAssistantError(f"Failed to set {self._number_id} to {level}")

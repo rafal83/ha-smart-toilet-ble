@@ -47,7 +47,8 @@
         "title": "Smart Toilet Options",
         "data": {
           "name": "Device Name",
-          "model": "Toilet Model"
+          "model": "Toilet Model",
+          "poll_interval": "Background Poll Interval (seconds, 0 = disabled, Hegii only)"
         }
       }
     }
@@ -96,7 +97,12 @@
       "radar_plus": {"name": "Radar Sensitivity +"},
       "radar_minus": {"name": "Radar Sensitivity -"},
       "auto_close_plus": {"name": "Auto Close Delay +"},
-      "auto_close_minus": {"name": "Auto Close Delay -"}
+      "auto_close_minus": {"name": "Auto Close Delay -"},
+      "refresh": {"name": "Refresh Status"},
+      "close_cover": {"name": "Close Cover"},
+      "comfort_wash": {"name": "Comfort Wash"},
+      "power_wash": {"name": "Power Wash"},
+      "nozzle_clean": {"name": "Nozzle Clean"}
     },
     "switch": {
       "auto_flush": {"name": "Auto Flush"},
@@ -128,7 +134,16 @@
       "lid_first_flush": {"name": "Lid First Then Flush"},
       "auto_ceramic_sterilize": {"name": "Auto Ceramic Sterilize"},
       "auto_nozzle_sterilize": {"name": "Auto Nozzle Sterilize"},
-      "auto_water_sterilize": {"name": "Auto Water Sterilize"}
+      "auto_water_sterilize": {"name": "Auto Water Sterilize"},
+      "ambient_light": {"name": "Ambient Light"},
+      "auto_open_cover": {"name": "Auto Open Cover"},
+      "smart_seat_temp": {"name": "Smart Seat Temp"},
+      "electrolyzed_water": {"name": "Electrolyzed Water"},
+      "silent_mode": {"name": "Silent Mode"},
+      "holiday_mode": {"name": "Holiday Mode"},
+      "close_cover_flush": {"name": "Close Lid Flush"},
+      "empty_clean_tube": {"name": "Anti-Scale Tube"},
+      "male_urine_flush": {"name": "Urine Flush"}
     },
     "number": {
       "seat_temp": {"name": "Seat Temperature"},
@@ -145,7 +160,23 @@
       "auto_close_delay": {"name": "Auto Close Delay"}
     },
     "sensor": {
-      "connection": {"name": "Connection Status"}
+      "connection": {"name": "Connection Status"},
+      "seat_temp_actual": {"name": "Seat Temperature (Actual)"},
+      "in_water_temp": {"name": "Inlet Water Temperature"},
+      "out_water_temp": {"name": "Outlet Water Temperature"},
+      "dry_temp_actual": {"name": "Dryer Temperature"},
+      "env_temp": {"name": "Ambient Temperature"},
+      "power_on_days": {"name": "Power-On Days"},
+      "flush_count": {"name": "Flush Count"},
+      "error_code": {"name": "Error Code"},
+      "detected_model": {"name": "Detected Model"},
+      "butt_wash_count": {"name": "Butt Wash Count"},
+      "women_wash_count": {"name": "Women's Wash Count"},
+      "dry_count": {"name": "Dry Count"},
+      "radar_distance": {"name": "Radar Distance"},
+      "cover_ring_state": {"name": "Cover/Ring State"},
+      "seat_status_raw": {"name": "Seat Status (Raw)"},
+      "flush_state_raw": {"name": "Flush State (Raw)"}
     },
     "select": {
       "light_mode": {

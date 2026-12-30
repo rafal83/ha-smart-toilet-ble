@@ -17,12 +17,22 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
 from .const import (
-    DOMAIN, 
-    TOILET_MODELS, 
+    DOMAIN,
+    HEGII_POLL_INTERVAL_DEFAULT,
+    PROTOCOL_HEGII,
+    TOILET_MODELS,
     DEFAULT_MODEL,
     DM_FILTER_NAMES,
     get_model,
 )
+from .hegii import HEGII_SERVICE_UUID, parse_hegii_advertisement
+
+
+def _is_hegii_service_uuid(service_uuids: Any) -> bool:
+    return any(
+        str(u).lower() == HEGII_SERVICE_UUID.lower()
+        for u in (service_uuids or ())
+    )
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,12 +77,25 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 name = device.name if device.name else "Unknown Device"
                 rssi = f" (RSSI: {device.rssi})" if device.rssi else ""
 
-                is_toilet = any(
+                is_dm_toilet = any(
                     name.lower().startswith(prefix.lower())
                     for prefix in DM_FILTER_NAMES
                 )
+                hegii_adv = parse_hegii_advertisement(
+                    device.name, getattr(device, "manufacturer_data", None)
+                )
+                is_hegii_uuid = _is_hegii_service_uuid(
+                    getattr(device, "service_uuids", None)
+                )
 
-                if is_toilet:
+                if hegii_adv is not None or is_hegii_uuid:
+                    model_hint = (
+                        f" ({hegii_adv.model_info.display_name})"
+                        if hegii_adv is not None and hegii_adv.model_info is not None
+                        else " (Hegii)"
+                    )
+                    matched_devices[address] = f"🚽 {name}{model_hint} - {address}{rssi}"
+                elif is_dm_toilet:
                     matched_devices[address] = f"🚽 {name} - {address}{rssi}"
                 elif name != "Unknown Device" or address not in other_devices:
                     other_devices[address] = f"{name} - {address}{rssi}"
@@ -246,8 +269,22 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         discovery_info = self._discovery_info
         mac_address = normalize_mac_address(discovery_info.address)
 
+        hegii_adv = parse_hegii_advertisement(
+            discovery_info.name,
+            getattr(discovery_info, "manufacturer_data", None),
+        )
+        is_hegii = hegii_adv is not None or _is_hegii_service_uuid(
+            getattr(discovery_info, "service_uuids", None)
+        )
+        default_model = "hegii_toilet" if is_hegii else DEFAULT_MODEL
+        default_name = (
+            hegii_adv.model_info.display_name
+            if hegii_adv is not None and hegii_adv.model_info is not None
+            else ("Hegii Smart Toilet" if is_hegii else "Smart Toilet")
+        )
+
         if user_input is not None:
-            model_id = user_input.get("model", DEFAULT_MODEL)
+            model_id = user_input.get("model", default_model)
             model = get_model(model_id)
             return self.async_create_entry(
                 title=f"{model.name} ({mac_address[-5:]})",
@@ -263,8 +300,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             for model_id, model in TOILET_MODELS.items()
         ]
         data_schema = vol.Schema({
-            vol.Required("name", default="Smart Toilet"): str,
-            vol.Required("model", default=DEFAULT_MODEL): selector.SelectSelector(
+            vol.Required("name", default=default_name): str,
+            vol.Required("model", default=default_model): selector.SelectSelector(
                 selector.SelectSelectorConfig(
                     options=model_options,
                     mode="dropdown",
@@ -292,19 +329,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class OptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options flow for Smart Toilet BLE.
 
-    self.config_entry is provided by Home Assistant.
+    Uses async_get_entry(self.handler) for HA 2024.11 compatibility without
+    triggering self.config_entry setter deprecations on newer HA releases.
     """
+
+    def _get_entry(self) -> config_entries.ConfigEntry:
+        entry = self.hass.config_entries.async_get_entry(self.handler)
+        if entry is None:
+            raise ValueError(f"Config entry {self.handler} not found")
+        return entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
+        entry = self._get_entry()
         if user_input is not None:
             # The coordinator only reads entry.data: persist the changes there.
             # The update listener registered in async_setup_entry reloads the entry.
             self.hass.config_entries.async_update_entry(
-                self.config_entry,
-                data={**self.config_entry.data, **user_input},
+                entry,
+                data={**entry.data, **user_input},
             )
             return self.async_create_entry(title="", data={})
 
@@ -314,21 +359,34 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             for model_id, model in TOILET_MODELS.items()
         ]
 
-        schema = vol.Schema({
+        current_model = entry.data.get("model", DEFAULT_MODEL)
+        fields: dict[Any, Any] = {
             vol.Optional(
                 "name",
-                default=self.config_entry.data.get("name", "Smart Toilet")
+                default=entry.data.get("name", "Smart Toilet")
             ): str,
             vol.Optional(
                 "model",
-                default=self.config_entry.data.get("model", DEFAULT_MODEL)
+                default=current_model
             ): selector.SelectSelector(
                 selector.SelectSelectorConfig(
                     options=model_options,
                     mode="dropdown",
                 )
             ),
-        })
+        }
+        if get_model(current_model).protocol == PROTOCOL_HEGII:
+            fields[
+                vol.Optional(
+                    "poll_interval",
+                    default=int(
+                        entry.data.get(
+                            "poll_interval", HEGII_POLL_INTERVAL_DEFAULT
+                        )
+                    ),
+                )
+            ] = vol.All(vol.Coerce(int), vol.Range(min=0, max=3600))
+        schema = vol.Schema(fields)
 
         return self.async_show_form(
             step_id="init",
