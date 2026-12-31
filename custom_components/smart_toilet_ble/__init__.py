@@ -444,6 +444,8 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
         self._hegii_bg_poll_task: asyncio.Task[bool] | None = None
         self._hegii_manual_waiters = 0
         self._hegii_poll_preempted = False
+        self._hegii_stop_epoch = 0
+        self._hegii_pending_action_tasks: dict[asyncio.Task[bool], int] = {}
         self._hegii_last_command_result: HegiiCommandResult | None = None
         self._hegii_init_task: asyncio.Task | None = None
         self._hegii_last_device_info: tuple[str | None, str | None] = (None, None)
@@ -1110,13 +1112,38 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                 return False
             raise
 
+    @staticmethod
+    def _is_hegii_action_command(function: int) -> bool:
+        """Return True for Hegii action commands that Stop should supersede."""
+        return (
+            function != HEGII_CMD_STOP
+            and function not in HEGII_SWITCH_CMD_BITS
+            and function not in HEGII_LEVEL_CMD_TO_KEY
+        )
+
+    def _invalidate_pending_hegii_actions(self) -> None:
+        """Advance the Stop epoch and cancel queued action tasks submitted earlier."""
+        self._hegii_stop_epoch += 1
+        epoch = self._hegii_stop_epoch
+        for task, submitted_epoch in list(self._hegii_pending_action_tasks.items()):
+            if submitted_epoch < epoch and not task.done():
+                task.cancel()
+
     async def _send_hegii_command(self, function: int, param1: int | None) -> bool:
         if function == -1:
             return await self.async_refresh_hegii()
         if self._shutting_down:
             return False
+        # Capture submission order synchronously before any await so Stop
+        # deterministically supersedes older pending actions while allowing
+        # commands submitted after Stop to run.
+        if function == HEGII_CMD_STOP:
+            self._invalidate_pending_hegii_actions()
+        submitted_epoch = self._hegii_stop_epoch
         return await self._run_hegii_manual_op(
-            self._send_hegii_command_impl(function, param1)
+            self._send_hegii_command_impl(
+                function, param1, submitted_epoch=submitted_epoch
+            )
         )
 
     @staticmethod
@@ -1125,9 +1152,35 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
             return value
         return None
 
-    async def _send_hegii_command_impl(self, function: int, param1: int | None) -> bool:
+    async def _send_hegii_command_impl(
+        self,
+        function: int,
+        param1: int | None,
+        *,
+        submitted_epoch: int | None = None,
+    ) -> bool:
+        is_action = self._is_hegii_action_command(function)
+        if submitted_epoch is None:
+            submitted_epoch = self._hegii_stop_epoch
+        if is_action and submitted_epoch < self._hegii_stop_epoch:
+            _LOGGER.debug(
+                "Skipping Hegii action 0x%02X superseded by Stop before queueing",
+                function,
+            )
+            return False
+
         priority = PRIORITY_STOP if function == HEGII_CMD_STOP else PRIORITY_MANUAL
-        async with self._command_lock.priority(priority):
+        current_task = asyncio.current_task()
+        lock_ctx = self._command_lock.priority(priority)
+        if is_action and current_task is not None:
+            self._hegii_pending_action_tasks[current_task] = submitted_epoch
+        try:
+            await lock_ctx.__aenter__()
+        finally:
+            if is_action and current_task is not None:
+                self._hegii_pending_action_tasks.pop(current_task, None)
+
+        try:
             if self._shutting_down:
                 self._hegii_last_command_result = HegiiCommandResult(
                     function,
@@ -1137,8 +1190,15 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                     "shutting_down",
                 )
                 return False
+            if is_action and submitted_epoch < self._hegii_stop_epoch:
+                _LOGGER.debug(
+                    "Skipping Hegii action 0x%02X superseded by Stop",
+                    function,
+                )
+                return False
             session_ref: HegiiSession | None = None
             transmitted = False
+            superseded = False
             level_write_pending: str | None = None
             switch_bit_pending: int | None = None
             result: HegiiCommandResult | None = None
@@ -1155,6 +1215,12 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                             False,
                             False,
                             "connect_failed",
+                        )
+                    elif is_action and submitted_epoch < self._hegii_stop_epoch:
+                        superseded = True
+                        _LOGGER.debug(
+                            "Aborting Hegii action 0x%02X after connect: superseded by Stop",
+                            function,
                         )
                     else:
                         # Always re-query 0xA6 0x04 inside this session before implicit
@@ -1205,7 +1271,13 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                         else:
                             val = int(param1)
 
-                        if precheck_reason is not None:
+                        if is_action and submitted_epoch < self._hegii_stop_epoch:
+                            superseded = True
+                            _LOGGER.debug(
+                                "Aborting Hegii action 0x%02X before write: superseded by Stop",
+                                function,
+                            )
+                        elif precheck_reason is not None:
                             result = HegiiCommandResult(
                                 function,
                                 HegiiCommandOutcome.FAILED,
@@ -1459,21 +1531,28 @@ class SmartToiletCoordinator(DataUpdateCoordinator):
                         False,
                         "close_failed",
                     )
-                if result is None:
-                    self._mark_hegii_comm_failed()
-                    result = HegiiCommandResult(
-                        function,
-                        HegiiCommandOutcome.FAILED,
-                        transmitted,
-                        False,
-                        "unknown",
-                    )
-                self._hegii_last_command_result = result
+                if not superseded:
+                    if result is None:
+                        self._mark_hegii_comm_failed()
+                        result = HegiiCommandResult(
+                            function,
+                            HegiiCommandOutcome.FAILED,
+                            transmitted,
+                            False,
+                            "unknown",
+                        )
+                    self._hegii_last_command_result = result
+                elif result is not None:
+                    self._hegii_last_command_result = result
                 self._safe_notify()
+            if superseded or result is None:
+                return False
             return result.outcome in (
                 HegiiCommandOutcome.CONFIRMED,
                 HegiiCommandOutcome.TRANSMITTED,
             )
+        finally:
+            await lock_ctx.__aexit__(None, None, None)
 
     async def _send_hegii_raw_impl(self, command: bytes) -> bool:
         async with self._command_lock.priority(PRIORITY_MANUAL):
