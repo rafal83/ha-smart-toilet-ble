@@ -2,34 +2,161 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - custom_components/smart_toilet_ble/manifest.json
+      - .github/workflows/release.yml
     tags:
       - "v*"
 
+# Validation jobs never need write access.
+permissions:
+  contents: read
+
 jobs:
-  release:
-    name: Release
+  prepare:
+    name: Detect release version
     runs-on: ubuntu-latest
-    permissions:
-      contents: write  # Required to create releases
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Get version
+      - name: Read and validate version
         id: version
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          manifest=custom_components/smart_toilet_ble/manifest.json
+          version=$(jq -er '.version | select(type == "string")' "$manifest")
+          tag="v$version"
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+              echo "::error::Tag $GITHUB_REF does not match manifest version $version"
+              exit 1
+            fi
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            previous=$(git show "$BEFORE:$manifest" | jq -er '.version | select(type == "string")')
+            if [[ "$previous" == "$version" ]]; then
+              echo "No manifest version change; skipping release."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # Automatic releases use strictly increasing stable versions (X.Y.Z).
+            python3 - "$previous" "$version" <<'PY'
+          import re
+          import sys
+
+          def stable(value):
+              if not re.fullmatch(r"(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)", value):
+                  raise SystemExit(f"Invalid stable version: {value!r}")
+              return tuple(map(int, value.split(".")))
+
+          if stable(sys.argv[2]) <= stable(sys.argv[1]):
+              raise SystemExit("Manifest version must increase for automatic releases")
+          PY
+          else
+            echo "::error::Unexpected release ref: $GITHUB_REF"
+            exit 1
+          fi
+
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  hacs:
+    name: HACS validation
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/hacs.yml
+    permissions:
+      contents: read
+
+  hassfest:
+    name: Home Assistant validation
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/hassfest.yml
+    permissions:
+      contents: read
+      packages: read
+
+  tests:
+    name: Unit tests
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python -B -W error -m unittest discover -s tests
+
+  release:
+    name: Publish release
+    needs: [prepare, hacs, hassfest, tests]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Create ZIP
         run: |
+          set -euo pipefail
           cd custom_components/smart_toilet_ble
-          zip -r ../../smart_toilet_ble.zip . -x "*.pyc" "__pycache__/*" "*.pyo"
+          zip -r ../../smart_toilet_ble.zip . -x "*.pyc" "__pycache__/*" "*/__pycache__/*" "*.pyo"
+          unzip -t ../../smart_toilet_ble.zip
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: smart_toilet_ble.zip
-          generate_release_notes: true
-          draft: false
-          prerelease: false
+      - name: Create or verify tag and publish release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          asset=smart_toilet_ble.zip
+
+          # Never move an existing tag. A retry may reuse a tag on this commit.
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            if [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$commit" ]]; then
+              echo "::error::Tag $TAG already points to a different commit"
+              exit 1
+            fi
+          else
+            git push origin "$commit:refs/tags/$TAG"
+          fi
+
+          # GITHUB_TOKEN-created tags do not trigger another workflow run.
+          # Publish the ZIP here, also supporting retries and manual tag releases.
+          if details=$(gh release view "$TAG" --json isDraft,assets); then
+            if jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' <<< "$details" >/dev/null; then
+              echo "Release asset already exists; leaving it unchanged."
+            else
+              gh release upload "$TAG" "$asset"
+            fi
+            if jq -e '.isDraft' <<< "$details" >/dev/null; then
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            gh release create "$TAG" "$asset" --verify-tag --title "$TAG" --generate-notes
+          fi
