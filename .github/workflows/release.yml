@@ -9,6 +9,11 @@ on:
       - .github/workflows/release.yml
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/hacs.yml
+      - .github/workflows/hassfest.yml
 
 # Validation jobs never need write access.
 permissions:
@@ -19,6 +24,7 @@ jobs:
     name: Detect release version
     runs-on: ubuntu-latest
     outputs:
+      validate: ${{ steps.version.outputs.validate }}
       publish: ${{ steps.version.outputs.publish }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
@@ -38,7 +44,12 @@ jobs:
           version=$(jq -er '.version | select(type == "string")' "$manifest")
           tag="v$version"
 
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Exercise the release pipeline on workflow changes without publishing.
+            echo "validate=true" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             if [[ "$GITHUB_REF" != "refs/tags/$tag" ]]; then
               echo "::error::Tag $GITHUB_REF does not match manifest version $version"
               exit 1
@@ -47,6 +58,7 @@ jobs:
             previous=$(git show "$BEFORE:$manifest" | jq -er '.version | select(type == "string")')
             if [[ "$previous" == "$version" ]]; then
               echo "No manifest version change; skipping release."
+              echo "validate=false" >> "$GITHUB_OUTPUT"
               echo "publish=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -69,13 +81,14 @@ jobs:
             exit 1
           fi
 
+          echo "validate=true" >> "$GITHUB_OUTPUT"
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   hacs:
     name: HACS validation
     needs: prepare
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.validate == 'true'
     uses: ./.github/workflows/hacs.yml
     permissions:
       contents: read
@@ -83,7 +96,7 @@ jobs:
   hassfest:
     name: Home Assistant validation
     needs: prepare
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.validate == 'true'
     uses: ./.github/workflows/hassfest.yml
     permissions:
       contents: read
@@ -92,7 +105,7 @@ jobs:
   tests:
     name: Unit tests
     needs: prepare
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.validate == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,10 +117,36 @@ jobs:
       - name: Run unit tests
         run: python -B -W error -m unittest discover -s tests
 
+  package:
+    name: Build and verify HACS ZIP
+    needs: prepare
+    if: needs.prepare.outputs.validate == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Create ZIP
+        run: |
+          set -euo pipefail
+          cd custom_components/smart_toilet_ble
+          zip -r ../../smart_toilet_ble.zip . -x "*.pyc" "__pycache__/*" "*/__pycache__/*" "*.pyo"
+          unzip -t ../../smart_toilet_ble.zip
+
+      - name: Store verified ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-toilet-ble-release
+          path: smart_toilet_ble.zip
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish release
-    needs: [prepare, hacs, hassfest, tests]
-    if: needs.prepare.outputs.publish == 'true'
+    needs: [prepare, hacs, hassfest, tests, package]
+    if: github.event_name == 'push' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: release-${{ needs.prepare.outputs.tag }}
@@ -120,12 +159,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Create ZIP
-        run: |
-          set -euo pipefail
-          cd custom_components/smart_toilet_ble
-          zip -r ../../smart_toilet_ble.zip . -x "*.pyc" "__pycache__/*" "*/__pycache__/*" "*.pyo"
-          unzip -t ../../smart_toilet_ble.zip
+      - name: Download verified ZIP
+        uses: actions/download-artifact@v4
+        with:
+          name: smart-toilet-ble-release
 
       - name: Create or verify tag and publish release
         env:
