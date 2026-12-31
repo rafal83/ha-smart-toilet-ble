@@ -2628,7 +2628,212 @@ class TestHegiiCoordinator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coord.hegii_state.levels.get("water_temp"), 4)
         self.assertIsNotNone(coord.hegii_state.auto_set_mask)
 
-    async def test_stop_jumps_ahead_of_queued_commands(self) -> None:
+    async def test_stop_jumps_ahead_of_queued_settings(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        holder: list[_CountingBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _CountingBleakClient(
+                level_reply=bytes([0, 4, 3, 2, 5, 1, 2, 3, 0]),
+                autoset_reply=(1 << 18),
+                disconnected_callback=disconnected_callback,
+            )
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish), patch.object(
+            self.pkg, "HEGII_POST_WRITE_DELAY", 0.01
+        ):
+            await coord._command_lock.acquire()
+            seat_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_SEAT_TEMP, 2)
+            )
+            light_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_AMBIENT_LIGHT, 1)
+            )
+            await asyncio.sleep(0.05)
+            stop_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1)
+            )
+            await asyncio.sleep(0.05)
+            coord._command_lock.release()
+            results = await asyncio.wait_for(
+                asyncio.gather(seat_task, light_task, stop_task), timeout=3.0
+            )
+
+        self.assertEqual(results, [True, True, True])
+        self.assertEqual(len(holder), 3)
+        frames = [
+            hegii.parse_hegii_frame(w) for c in holder for w in c.writes
+        ]
+        cmd_order = [f.cmd for f in frames if f is not None and f.cmd != hegii.HEGII_CMD_SYSTEM]
+        self.assertEqual(
+            cmd_order,
+            [
+                hegii.HEGII_CMD_STOP,
+                hegii.HEGII_CMD_SEAT_TEMP,
+                hegii.HEGII_CMD_AMBIENT_LIGHT,
+            ],
+        )
+
+    async def test_stop_invalidates_prior_pending_actions_but_allows_newer_actions(
+        self,
+    ) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        holder: list[_CountingBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _CountingBleakClient(
+                reply_optional=True,
+                disconnected_callback=disconnected_callback,
+            )
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            # Establish healthy Standby state first.
+            self.assertTrue(await coord.async_refresh_hegii())
+            holder.clear()
+
+            await coord._command_lock.acquire()
+            wash_before = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_BUTT_WASH, None)
+            )
+            flush_before = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_FLUSH, 1)
+            )
+            await asyncio.sleep(0.05)
+
+            stop_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1)
+            )
+            await asyncio.sleep(0.05)
+
+            # Callers of cancelled prior actions complete cleanly before lock release.
+            before_results = await asyncio.wait_for(
+                asyncio.gather(wash_before, flush_before), timeout=1.0
+            )
+            self.assertEqual(before_results, [False, False])
+
+            # New action commands submitted AFTER Stop must execute normally.
+            flush_after = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_FLUSH, 1)
+            )
+            cover_after = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_COVER, 1)
+            )
+            await asyncio.sleep(0.05)
+
+            coord._command_lock.release()
+            after_results = await asyncio.wait_for(
+                asyncio.gather(stop_task, flush_after, cover_after), timeout=3.0
+            )
+
+        self.assertEqual(after_results, [True, True, True])
+        self.assertEqual(len(holder), 3)
+        frames = [
+            hegii.parse_hegii_frame(w) for c in holder for w in c.writes
+        ]
+        cmd_order = [f.cmd for f in frames if f is not None and f.cmd != hegii.HEGII_CMD_SYSTEM]
+        self.assertEqual(
+            cmd_order,
+            [
+                hegii.HEGII_CMD_STOP,
+                hegii.HEGII_CMD_FLUSH,
+                hegii.HEGII_CMD_COVER,
+            ],
+        )
+        self.assertNotIn(hegii.HEGII_CMD_BUTT_WASH, cmd_order)
+        self.assertEqual(coord.hegii_connection_status, "Standby")
+        self.assertFalse(coord.hegii_state_stale)
+        self.assertEqual(coord.hegii_state.seat_temp_actual, 33)
+        self.assertFalse(coord._hegii_pending_action_tasks)
+        self.assertFalse(coord._command_lock.locked())
+
+    async def test_stop_invalidates_action_submitted_same_tick(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        holder: list[_CountingBleakClient] = []
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _CountingBleakClient(disconnected_callback=disconnected_callback)
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            wash_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_BUTT_WASH, None)
+            )
+            stop_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1)
+            )
+            wash_ok, stop_ok = await asyncio.wait_for(
+                asyncio.gather(wash_task, stop_task), timeout=2.0
+            )
+
+        self.assertFalse(wash_ok)
+        self.assertTrue(stop_ok)
+        frames = [
+            hegii.parse_hegii_frame(w) for c in holder for w in c.writes
+        ]
+        cmd_order = [f.cmd for f in frames if f is not None and f.cmd != hegii.HEGII_CMD_SYSTEM]
+        self.assertEqual(cmd_order, [hegii.HEGII_CMD_STOP])
+        self.assertEqual(coord.hegii_connection_status, "Standby")
+        self.assertFalse(coord._hegii_pending_action_tasks)
+
+    async def test_stop_aborts_action_in_pre_write_level_query(self) -> None:
+        coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
+        in_level_query = asyncio.Event()
+        release_level_query = asyncio.Event()
+        holder: list[_CountingBleakClient] = []
+
+        class _GatedLevelClient(_CountingBleakClient):
+            async def write_gatt_char(self, uuid, data, response=False):
+                frame = hegii.parse_hegii_frame(bytes(data))
+                if (
+                    frame is not None
+                    and frame.cmd == hegii.HEGII_CMD_SYSTEM
+                    and frame.sub == hegii.HEGII_SUB_LEVEL
+                ):
+                    in_level_query.set()
+                    await release_level_query.wait()
+                await super().write_gatt_char(uuid, data, response=response)
+
+        async def fake_establish(cls, dev, addr, disconnected_callback=None, **kw):
+            c = _GatedLevelClient(disconnected_callback=disconnected_callback)
+            holder.append(c)
+            return c
+
+        with patch.object(self.pkg, "establish_connection", fake_establish):
+            wash_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_BUTT_WASH, None)
+            )
+            await asyncio.wait_for(in_level_query.wait(), timeout=1.0)
+            stop_task = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1)
+            )
+            await asyncio.sleep(0.05)
+            release_level_query.set()
+            wash_ok, stop_ok = await asyncio.wait_for(
+                asyncio.gather(wash_task, stop_task), timeout=2.0
+            )
+
+        self.assertFalse(wash_ok)
+        self.assertTrue(stop_ok)
+        frames = [
+            hegii.parse_hegii_frame(w) for c in holder for w in c.writes
+        ]
+        cmd_order = [f.cmd for f in frames if f is not None and f.cmd != hegii.HEGII_CMD_SYSTEM]
+        self.assertEqual(cmd_order, [hegii.HEGII_CMD_STOP])
+        self.assertEqual(coord.hegii_connection_status, "Standby")
+        self.assertEqual(
+            coord.last_hegii_command_result.function, hegii.HEGII_CMD_STOP
+        )
+        self.assertEqual(
+            coord.last_hegii_command_result.outcome,
+            hegii.HegiiCommandOutcome.TRANSMITTED,
+        )
+
+    async def test_multiple_stops_do_not_cancel_each_other(self) -> None:
         coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
         holder: list[_CountingBleakClient] = []
 
@@ -2639,35 +2844,24 @@ class TestHegiiCoordinator(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.pkg, "establish_connection", fake_establish):
             await coord._command_lock.acquire()
-            flush_task = asyncio.create_task(
-                coord.send_toilet_command(hegii.HEGII_CMD_FLUSH, 1)
+            stop1 = asyncio.create_task(
+                coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1)
             )
-            cover_task = asyncio.create_task(
-                coord.send_toilet_command(hegii.HEGII_CMD_COVER, 1)
-            )
-            await asyncio.sleep(0.05)
-            stop_task = asyncio.create_task(
+            stop2 = asyncio.create_task(
                 coord.send_toilet_command(hegii.HEGII_CMD_STOP, 1)
             )
             await asyncio.sleep(0.05)
             coord._command_lock.release()
-            results = await asyncio.wait_for(
-                asyncio.gather(flush_task, cover_task, stop_task), timeout=3.0
+            res = await asyncio.wait_for(
+                asyncio.gather(stop1, stop2), timeout=2.0
             )
 
-        self.assertEqual(results, [True, True, True])
-        self.assertEqual(len(holder), 3)
+        self.assertEqual(res, [True, True])
         frames = [
             hegii.parse_hegii_frame(w) for c in holder for w in c.writes
         ]
-        self.assertEqual(
-            [f.cmd for f in frames],
-            [
-                hegii.HEGII_CMD_STOP,
-                hegii.HEGII_CMD_FLUSH,
-                hegii.HEGII_CMD_COVER,
-            ],
-        )
+        cmd_order = [f.cmd for f in frames if f is not None and f.cmd != hegii.HEGII_CMD_SYSTEM]
+        self.assertEqual(cmd_order, [hegii.HEGII_CMD_STOP, hegii.HEGII_CMD_STOP])
 
     async def test_background_poll_skips_while_manual_waiter_pending(self) -> None:
         coord = self.pkg.SmartToiletCoordinator(self.hass, self.entry)
